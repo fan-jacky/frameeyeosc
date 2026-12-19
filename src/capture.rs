@@ -2,9 +2,9 @@
 //! eyes shut), on the panel's request. The panel turns the averages into the gaze zero point and
 //! gains and each eye's lid fit.
 
-use crate::config::GazeCapture;
+use crate::config::{AfkCapture, AfkExpression, GazeCapture};
 #[cfg(test)]
-use crate::config::{CAPTURE_SECONDS, CAPTURE_SKIP};
+use crate::config::{AFK_CAPTURE_SECONDS, AFK_CAPTURE_SKIP, CAPTURE_SECONDS, CAPTURE_SKIP};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -215,6 +215,174 @@ impl CaptureResult {
     }
 }
 
+/// What status.json reports about the latest AFK expression recording.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AfkCaptureResult {
+    pub id: i64,
+    pub state: CaptureState,
+    /// Averaged expression once done with at least one sample; None while running or if no samples arrived.
+    pub expression: Option<AfkExpression>,
+    pub samples: u32,
+    pub received: u32,
+    pub rate: Option<f32>,
+}
+
+impl AfkCaptureResult {
+    pub fn log_line(&self) -> String {
+        let rate = self.rate.map_or_else(String::new, |rate| format!(" at {rate:.0} Hz"));
+        let Some(expr) = self.expression else {
+            return format!(
+                "AFK expression capture {}: no usable samples ({} received{rate})",
+                self.id, self.received
+            );
+        };
+        format!(
+            "AFK expression capture {}: lids L {:.3} R {:.3}, gaze ({:+.3}, {:+.3}) from {} of {} samples{rate}",
+            self.id, expr.lids[0], expr.lids[1], expr.gaze[4], expr.gaze[5], self.samples, self.received
+        )
+    }
+}
+
+/// One AFK expression capture in progress: skips the countdown (`skip`), then averages processed eye/face values
+/// (including closed eyes) until `seconds` have elapsed.
+pub struct AfkRecorder {
+    request: AfkCapture,
+    started: Instant,
+    first_time: Option<f64>,
+    last_time: f64,
+    all: u32,
+    received: u32,
+    samples: u32,
+    gaze: [f64; 6],
+    lids: [f64; 2],
+    squint: [f64; 2],
+    squint_count: [u32; 2],
+    pupil_dilation: [f64; 2],
+    pupil_dilation_count: [u32; 2],
+    pupil_diameter: [f64; 2],
+    pupil_diameter_count: [u32; 2],
+    brows: [f64; 2],
+    brows_count: u32,
+}
+
+impl AfkRecorder {
+    pub fn new(request: AfkCapture) -> Self {
+        Self {
+            request,
+            started: Instant::now(),
+            first_time: None,
+            last_time: 0.0,
+            all: 0,
+            received: 0,
+            samples: 0,
+            gaze: [0.0; 6],
+            lids: [0.0; 2],
+            squint: [0.0; 2],
+            squint_count: [0; 2],
+            pupil_dilation: [0.0; 2],
+            pupil_dilation_count: [0; 2],
+            pupil_diameter: [0.0; 2],
+            pupil_diameter_count: [0; 2],
+            brows: [0.0; 2],
+            brows_count: 0,
+        }
+    }
+
+    /// Take one processed sample. Returns true once the capture duration has elapsed.
+    pub fn add(
+        &mut self,
+        time: f64,
+        gaze: [f32; 6],
+        lids: [f32; 2],
+        squint: [Option<f32>; 2],
+        pupil_dilation: [Option<f32>; 2],
+        pupil_diameter: [Option<f32>; 2],
+        brows: Option<[f32; 2]>,
+    ) -> bool {
+        let elapsed = time - *self.first_time.get_or_insert(time);
+        if elapsed >= self.request.seconds {
+            return true;
+        }
+        self.all += 1;
+        self.last_time = time;
+        if elapsed >= self.request.skip {
+            self.received += 1;
+            if gaze.iter().chain(&lids).all(|v| v.is_finite()) {
+                for (sum, val) in self.gaze.iter_mut().zip(gaze) {
+                    *sum += f64::from(val);
+                }
+                for (sum, val) in self.lids.iter_mut().zip(lids) {
+                    *sum += f64::from(val);
+                }
+                for side in 0..2 {
+                    if let Some(v) = squint[side].filter(|v| v.is_finite()) {
+                        self.squint[side] += f64::from(v);
+                        self.squint_count[side] += 1;
+                    }
+                    if let Some(v) = pupil_dilation[side].filter(|v| v.is_finite()) {
+                        self.pupil_dilation[side] += f64::from(v);
+                        self.pupil_dilation_count[side] += 1;
+                    }
+                    if let Some(v) = pupil_diameter[side].filter(|v| v.is_finite()) {
+                        self.pupil_diameter[side] += f64::from(v);
+                        self.pupil_diameter_count[side] += 1;
+                    }
+                }
+                if let Some([l, r]) = brows.filter(|b| b[0].is_finite() && b[1].is_finite()) {
+                    self.brows[0] += f64::from(l);
+                    self.brows[1] += f64::from(r);
+                    self.brows_count += 1;
+                }
+                self.samples += 1;
+            }
+        }
+        false
+    }
+
+    pub fn timed_out(&self) -> bool {
+        self.started.elapsed() >= Duration::from_secs_f64(self.request.seconds) + TIMEOUT_EXTRA
+    }
+
+    pub fn result(&self, state: CaptureState) -> AfkCaptureResult {
+        let round4 = |v: f64| ((v * 10_000.0).round() / 10_000.0) as f32;
+        let known = state == CaptureState::Done && self.samples > 0;
+        let expression = known.then(|| {
+            let n = f64::from(self.samples);
+            let opt_avg = |sum: [f64; 2], count: [u32; 2], lo: f32, hi: f32| -> [Option<f32>; 2] {
+                std::array::from_fn(|side| {
+                    (2 * count[side] >= self.samples && count[side] > 0)
+                        .then(|| round4(sum[side] / f64::from(count[side])).clamp(lo, hi))
+                })
+            };
+            let brows = (2 * self.brows_count >= self.samples && self.brows_count > 0).then(|| {
+                let c = f64::from(self.brows_count);
+                [round4(self.brows[0] / c).clamp(0.0, 1.0), round4(self.brows[1] / c).clamp(0.0, 1.0)]
+            });
+            AfkExpression {
+                gaze: self.gaze.map(|sum| round4(sum / n).clamp(-1.0, 1.0)),
+                lids: self.lids.map(|sum| round4(sum / n).clamp(0.0, 1.0)),
+                squint: opt_avg(self.squint, self.squint_count, 0.0, 1.0),
+                pupil_dilation: opt_avg(self.pupil_dilation, self.pupil_dilation_count, 0.0, 1.0),
+                pupil_diameter: opt_avg(self.pupil_diameter, self.pupil_diameter_count, 0.0, 20.0),
+                brows,
+            }
+        });
+        AfkCaptureResult {
+            id: self.request.id,
+            state,
+            expression,
+            samples: if state == CaptureState::Done { self.samples } else { 0 },
+            received: if state == CaptureState::Done { self.received } else { 0 },
+            rate: self.rate(),
+        }
+    }
+
+    fn rate(&self) -> Option<f32> {
+        let span = self.last_time - self.first_time?;
+        (self.all > 1 && span > 0.0).then(|| (f64::from(self.all - 1) / span) as f32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +578,40 @@ mod tests {
         let result = capture.result(CaptureState::Done);
         assert_eq!(result.camera_open, [false, true]);
         assert!(result.log_line().contains("openness L 0.150 R 0.000 (R open on the eye camera) from "));
+    }
+
+    #[test]
+    fn afk_recorder_skips_countdown_and_averages_closed_and_camera_values() {
+        let mut rec = AfkRecorder::new(AfkCapture {
+            id: 4,
+            seconds: AFK_CAPTURE_SECONDS,
+            skip: AFK_CAPTURE_SKIP,
+        });
+        let mut done = false;
+        for i in 0..=450 {
+            let t = 10.0 + f64::from(i) / 90.0;
+            let settled = t - 10.0 >= AFK_CAPTURE_SKIP;
+            let lids = if settled { [0.02, 0.04] } else { [0.75, 0.75] };
+            let gaze = if settled { [0.1, -0.2, 0.1, -0.2, 0.1, -0.2] } else { [0.8, 0.8, 0.8, 0.8, 0.8, 0.8] };
+            let squint = if settled { [Some(0.3), Some(0.2)] } else { [None, None] };
+            let pd = if settled { [Some(0.4), None] } else { [None, None] };
+            let pm = if settled { [Some(3.5), None] } else { [None, None] };
+            let brows = if settled { Some([0.1, 0.2]) } else { None };
+            if rec.add(t, gaze, lids, squint, pd, pm, brows) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        let result = rec.result(CaptureState::Done);
+        assert_eq!((result.id, result.state), (4, CaptureState::Done));
+        assert!(result.samples >= 130);
+        let expr = result.expression.unwrap();
+        assert!((expr.lids[0] - 0.02).abs() < 1e-3 && (expr.lids[1] - 0.04).abs() < 1e-3);
+        assert!((expr.gaze[4] - 0.1).abs() < 1e-3 && (expr.gaze[5] + 0.2).abs() < 1e-3);
+        assert_eq!(expr.squint, [Some(0.3), Some(0.2)]);
+        assert_eq!(expr.pupil_dilation, [Some(0.4), None]);
+        assert_eq!(expr.pupil_diameter, [Some(3.5), None]);
+        assert_eq!(expr.brows, Some([0.1, 0.2]));
     }
 }

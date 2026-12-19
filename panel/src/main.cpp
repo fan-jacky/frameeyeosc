@@ -267,7 +267,7 @@ void printUsage() {
         "      --tab basic|output|gaze|eyefit|lids|advanced|eyecam  Draw this tab (eyecam: only while eyecam-rec runs,\n"
         "                        or with --fake-eyecam)\n"
         "      --fit-details [gaze|lids]  Open \"Fine-tune\" on the Eye fit tab (default: its gaze page)\n"
-        "      --lids-page look|blinks|fine|brows  The Eyelids tab's sub-tab (default look)\n"
+        "      --lids-page look|blinks|fine|brows|afk  The Eyelids tab's sub-tab (default look)\n"
         "      --gaze-page motion|reach|glitch  The Gaze tab's sub-tab (default motion)\n"
         "      --output-page main|apps  The Output tab's sub-tab (default main)\n"
         "      --extras-row-delete N  \"Other apps\"' row N (from 0) asking whether to delete it (its own Delete)\n"
@@ -449,9 +449,11 @@ void printUsage() {
         "  --probe               Diagnostics: connect to SteamVR as a background app and describe the resident panel\n"
         "  --probe-switch-away [S]  Diagnostics: switch the dashboard to a temporary overlay for S s (default 3)\n"
         "  --version             Print the version\n"
-        "  --action recenter|fit|stop|relearn|open  Ask the running panel to start the gaze re-center, start the eye\n"
-        "                        fit, stop the fit or re-center running, relearn the relaxed eyes on the eye cameras,\n"
-        "                        or open the panel (as its buttons do; the dashboard may stay closed). Never starts the\n"
+        "  --action recenter|fit|stop|relearn|open|pause|resume|toggle-pause|record-afk\n"
+        "                        Ask the running panel to start the gaze re-center, start the eye fit, stop the fit or\n"
+        "                        re-center (or AFK recording) running, relearn the relaxed eyes on the eye cameras,\n"
+        "                        open the panel, pause/resume/toggle sending (triggering the AFK expression when\n"
+        "                        enabled), or record the current expression as the AFK expression. Never starts the\n"
         "                        panel. Prints one line to stderr and exits with:\n"
         "                        0 accepted (started / stopped / shown), 1 unknown action or bad arguments (any usage\n"
         "                        error of this program exits 1), 2 panel not running, 3 no answer from the panel,\n"
@@ -853,7 +855,7 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.lidsPage = argv[++i];
             LidsPage page;
             if (!ui_state::parseLidsPage(options.lidsPage, page)) {
-                std::fprintf(stderr, "--lids-page must be look, blinks, fine or brows: %s\n", options.lidsPage.c_str());
+                std::fprintf(stderr, "--lids-page must be look, blinks, fine, brows or afk: %s\n", options.lidsPage.c_str());
                 return false;
             }
         } else if (arg == "--history") {
@@ -3209,7 +3211,8 @@ std::string statusSignature(const EyeStatus& s) {
                      e.net + "," + e.refused + "," + e.lastError;
     }
     signature += "|" + s.configError + "|" + s.sourceError + "|" + s.dominantEye + "|" +
-                 (s.opennessSaturated ? "saturated" : "") + "|" + s.configPath + "|" + s.calibrationPath + "|";
+                 (s.opennessSaturated ? "saturated" : "") + "|" + (s.afkActive ? "afk" : "") + "|" + s.configPath +
+                 "|" + s.calibrationPath + "|";
     for (const auto& name : s.locked) signature += name + ",";
     if (s.effective.isObject()) signature += writeJson(s.effective);
     return signature;
@@ -3269,6 +3272,30 @@ long long writeCaptureRequest(PanelModel& model, const char* target, double seco
     if (!ok) return 0;
     lastId = id;
     std::fprintf(stderr, "[fit] asked for gaze capture %lld (%s, %.1f s)\n", id, target, seconds);
+    return id;
+}
+
+/**
+ * Ask frameeyeosc for an AFK expression capture: afk_capture = {"id": nextId, "seconds": ..., "skip": ...}.
+ */
+long long writeAfkCaptureRequest(PanelModel& model, double seconds, double skip, long long& lastId) {
+    long long id = 0;
+    const long long last = lastId;
+    const bool ok = writeConfig(model, [&id, last, seconds, skip](JsonValue& root) {
+        const JsonValue* old = root.get(key::kAfkCapture);
+        const JsonValue* oldId = old != nullptr && old->isObject() ? old->get("id") : nullptr;
+        const long long written = oldId != nullptr && oldId->isNumber() ? static_cast<long long>(oldId->number) : 0;
+        id = std::max(written, last) + 1;
+        JsonValue request;
+        request.type = JsonValue::Type::Object;
+        request.set("id", JsonValue::makeNumber(static_cast<double>(id), true));
+        request.set("seconds", JsonValue::makeNumber(seconds));
+        request.set("skip", JsonValue::makeNumber(skip));
+        root.set(key::kAfkCapture, request);
+    });
+    if (!ok) return 0;
+    lastId = id;
+    std::fprintf(stderr, "[afk] asked for AFK expression capture %lld (%.1f s, skip %.1f s)\n", id, seconds, skip);
     return id;
 }
 
@@ -3991,6 +4018,16 @@ void applyHit(const PanelHit& hit, PanelModel& model, EyePanel& panel, Autostart
             std::fprintf(stderr, "[fit] stopped\n");
             if (fit != nullptr) fit->cancel();
             return;
+        case PanelAction::AfkRecordStart:
+        case PanelAction::AfkRecordCancel:
+            return;  // handled in runOverlay
+        case PanelAction::AfkClear:
+            model.afkRecord.outcome.clear();
+            change = [](JsonValue& root) {
+                root.set(key::kAfkExpression, JsonValue::makeNull());
+                root.set(key::kAfkExpressionEnabled, JsonValue::makeBool(false));
+            };
+            break;
         case PanelAction::FitReset: {
             std::vector<std::string> unlocked;
             for (const std::string& name : fitResetKeys()) {
@@ -4448,6 +4485,19 @@ int runOverlay(const Options& options) {
     // Re-centering by itself when the headset is put on (auto_recenter); armed now for the first wearing
     auto_recenter::Watcher recenter;
     long long lastCaptureId = 0;
+    // AFK expression recording session (3 s countdown + 1.5 s sample average)
+    constexpr double kAfkCountdownSec = 3.0;
+    constexpr double kAfkSampleSec = 1.5;
+    constexpr double kAfkTotalSec = kAfkCountdownSec + kAfkSampleSec;
+    constexpr double kAfkTimeoutSec = kAfkTotalSec + 5.0;
+    struct AfkRecordSession {
+        bool active = false;
+        long long captureId = 0;
+        long long lastId = 0;
+        double startedAt = 0.0;
+        int lastTickSec = 0;
+        bool sampleTonePlayed = false;
+    } afkRec;
     // The eye fit's sound cues: files written once now, played while the fit runs (if fit_sounds is on)
     sounds::Player player;
     player.init(soundsDir(model.statusPath));
@@ -4542,6 +4592,39 @@ int runOverlay(const Options& options) {
         calibWatch.end();
         submitRecord(std::move(pending));
     };
+    const auto startAfkRecord = [&]() {
+        const long long id = writeAfkCaptureRequest(model, kAfkTotalSec, kAfkCountdownSec, afkRec.lastId);
+        lastStamp = configStamp(model.configPath);
+        if (id == 0) {
+            model.afkRecord = {};
+            model.afkRecord.outcome = "failed";
+            if (model.config.flag(key::kFitSounds)) player.play(sounds::Cue::Fail);
+            dirty = true;
+            return;
+        }
+        afkRec.active = true;
+        afkRec.captureId = id;
+        afkRec.startedAt = nowSeconds();
+        afkRec.lastTickSec = static_cast<int>(kAfkCountdownSec);
+        afkRec.sampleTonePlayed = false;
+        model.afkRecord.active = true;
+        model.afkRecord.countdownSec = kAfkCountdownSec;
+        model.afkRecord.sampling = false;
+        model.afkRecord.outcome.clear();
+        model.afkRecord.error.clear();
+        if (model.config.flag(key::kFitSounds)) player.play(sounds::Cue::Tick);
+        dirty = true;
+    };
+    const auto cancelAfkRecord = [&]() {
+        if (!afkRec.active) return;
+        afkRec.active = false;
+        model.afkRecord.active = false;
+        model.afkRecord.sampling = false;
+        model.afkRecord.countdownSec = 0.0;
+        model.afkRecord.outcome = "cancelled";
+        std::fprintf(stderr, "[afk] recording cancelled\n");
+        dirty = true;
+    };
     while (!gStopRequested && !userQuit) {
         if (gShowRequested) {
             gShowRequested = 0;
@@ -4572,7 +4655,7 @@ int runOverlay(const Options& options) {
         const bool fitting = fit.active();
         // (also while the debug dots are on, so their switch and distance apply without opening the dashboard; and
         // every kWatchStatusReadSec while there is a fit to re-center when the headset is put on)
-        const bool often = visible || fitting || dots.isOpen();
+        const bool often = visible || fitting || dots.isOpen() || afkRec.active;
         const bool watching =
             autoRecenter(model.config) != AutoRecenter::Off && fitInConfig(SettingsView(model)).gazeFitted;
         const double readEvery = often ? kStatusReadSec : kWatchStatusReadSec;
@@ -4642,6 +4725,10 @@ int runOverlay(const Options& options) {
                     if (hit.action == PanelAction::Quit) {
                         std::fprintf(stderr, "[VR] quitting from the panel's \"Quit\"\n");
                         userQuit = true;
+                    } else if (hit.action == PanelAction::AfkRecordStart) {
+                        startAfkRecord();
+                    } else if (hit.action == PanelAction::AfkRecordCancel) {
+                        cancelAfkRecord();
                     } else if (hit.action == PanelAction::DataDeleteConfirm) {
                         startDataDelete(static_cast<stored::Kind>(hit.arg), model, eyeLog, eyeLogData, dataControl);
                         dirty = true;
@@ -4804,6 +4891,9 @@ int runOverlay(const Options& options) {
             state.gazeFitted = fitInConfig(view).gazeFitted;
             state.fitActive = fit.active();
             state.fitIsRecenter = fit.view().mode == gaze_fit::Mode::Center;
+            state.sending = view.flag(key::kSending);
+            state.sendingLocked = view.locked(key::kSending);
+            state.afkRecording = afkRec.active;
             if (request.action == action_socket::Action::Relearn) {
                 // eyecam-rec's status as it is now (it is read once a second while nothing runs)
                 model.eyecam.status = eyecam::readStatus(model.eyecamDir);
@@ -4840,6 +4930,25 @@ int runOverlay(const Options& options) {
                     fit.cancel();
                     break;
                 case Effect::ShowPanel: vr.showPanel(); break;
+                case Effect::Pause:
+                case Effect::Resume: {
+                    const bool sendNow = decision.effect == Effect::Resume;
+                    writeConfig(model, [sendNow](JsonValue& root) {
+                        root.set(key::kSending, JsonValue::makeBool(sendNow));
+                    });
+                    lastStamp = configStamp(model.configPath);
+                    if (model.config.flag(key::kFitSounds)) {
+                        player.play(sendNow ? sounds::Cue::Open : sounds::Cue::Pip);
+                    }
+                    dirty = true;
+                    break;
+                }
+                case Effect::StartAfkRecord:
+                    startAfkRecord();
+                    break;
+                case Effect::StopAfkRecord:
+                    cancelAfkRecord();
+                    break;
                 case Effect::Relearn: {
                     // Answered once eyecam-rec has (below), unless it can't even be asked
                     const std::string socket = model.eyecamDir + "/ctl.sock";
@@ -4892,6 +5001,64 @@ int runOverlay(const Options& options) {
             return v.phase == gaze_fit::Phase::Failed && v.failure == gaze_fit::Failure::DashboardOpened;
         };
         fitTrigger = "panel";
+
+        // AFK expression recording progress & completion (works with dashboard open or closed)
+        if (afkRec.active) {
+            const double now = nowSeconds();
+            const double elapsed = now - afkRec.startedAt;
+            const bool soundsOn = model.config.flag(key::kFitSounds);
+            const AfkCaptureStatus& cap = model.status.afkCapture;
+            if (cap.present && cap.id == afkRec.captureId && cap.done) {
+                afkRec.active = false;
+                model.afkRecord.active = false;
+                model.afkRecord.sampling = false;
+                model.afkRecord.countdownSec = 0.0;
+                if (cap.hasExpression) {
+                    const JsonValue savedExpr = cap.expression;
+                    const bool ok = writeConfig(model, [&savedExpr](JsonValue& root) {
+                        root.set(key::kAfkExpression, savedExpr);
+                        root.set(key::kAfkExpressionEnabled, JsonValue::makeBool(true));
+                    });
+                    lastStamp = configStamp(model.configPath);
+                    model.afkRecord.outcome = ok ? "saved" : "failed";
+                    if (soundsOn) player.play(ok ? sounds::Cue::Done : sounds::Cue::Fail);
+                    std::fprintf(stderr, "[afk] expression %s (%d samples)\n", ok ? "saved" : "write failed",
+                                 cap.samples);
+                } else {
+                    model.afkRecord.outcome = "failed";
+                    if (soundsOn) player.play(sounds::Cue::Fail);
+                    std::fprintf(stderr, "[afk] recording failed (no usable samples)\n");
+                }
+                dirty = true;
+            } else if (elapsed >= kAfkTimeoutSec) {
+                afkRec.active = false;
+                model.afkRecord.active = false;
+                model.afkRecord.sampling = false;
+                model.afkRecord.countdownSec = 0.0;
+                model.afkRecord.outcome = "failed";
+                if (soundsOn) player.play(sounds::Cue::Fail);
+                std::fprintf(stderr, "[afk] recording timed out\n");
+                dirty = true;
+            } else if (elapsed < kAfkCountdownSec) {
+                const double rem = kAfkCountdownSec - elapsed;
+                const int sec = std::max(1, static_cast<int>(std::ceil(rem)));
+                model.afkRecord.countdownSec = rem;
+                model.afkRecord.sampling = false;
+                if (sec < afkRec.lastTickSec) {
+                    afkRec.lastTickSec = sec;
+                    if (soundsOn) player.play(sounds::Cue::Tick);
+                    dirty = true;
+                }
+            } else {
+                model.afkRecord.countdownSec = 0.0;
+                if (!afkRec.sampleTonePlayed) {
+                    afkRec.sampleTonePlayed = true;
+                    model.afkRecord.sampling = true;
+                    if (soundsOn) player.play(sounds::Cue::Pop);
+                    dirty = true;
+                }
+            }
+        }
 
         // The eye fit: requests and results go through config.json and status.json; the target shows over the open
         // dashboard too (it is nearer)
@@ -5528,7 +5695,8 @@ int runOverlay(const Options& options) {
         // While eyecam-rec runs, as often as with the panel open, so the light follows its steps closely
         const bool eyecamLive = model.eyecam.visible || vr.fillShown() || eyecamControl.busy();
         if (!(targetUp && vr.waitFrameSync(kFrameSyncTimeoutMs))) {
-            sleepInterruptible(everyFrame ? kFitPollSec : ((visible || eyecamLive) ? kPanelPollSec : kClosedPollSec));
+            sleepInterruptible(everyFrame ? kFitPollSec
+                                          : ((visible || eyecamLive || afkRec.active) ? kPanelPollSec : kClosedPollSec));
         }
     }
 

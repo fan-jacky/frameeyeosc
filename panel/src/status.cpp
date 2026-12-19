@@ -121,6 +121,7 @@ EyeStatus parseStatus(const std::string& text, double now, bool checkPid) {
     status.maxProcessingMs = readNumber(root, "max_processing_ms", NAN);
     status.droppedRate = readNumber(root, "dropped_rate", NAN);
     status.tracking = readBool(root, "tracking");
+    status.afkActive = readBool(root, "afk_active");
 
     if (const JsonValue* raw = root.get("raw"); raw != nullptr && raw->isObject()) {
         status.hasRaw = true;
@@ -257,6 +258,21 @@ EyeStatus parseStatus(const std::string& text, double now, bool checkPid) {
                 for (size_t eye = 0; eye < 2 && eye < open->items.size(); ++eye) {
                     c.cameraOpen[eye] = open->items[eye].isBool() && open->items[eye].boolean;
                 }
+            }
+        }
+    }
+    if (const JsonValue* afk = root.get("afk_capture"); afk != nullptr && afk->isObject()) {
+        const JsonValue* id = afk->get("id");
+        if (id != nullptr && id->isNumber()) {
+            AfkCaptureStatus& c = status.afkCapture;
+            c.present = true;
+            c.id = static_cast<long long>(id->number);
+            c.done = readText(*afk, "state") == "done";
+            c.samples = static_cast<int>(readNumber(*afk, "samples", 0));
+            c.received = static_cast<int>(readNumber(*afk, "received", 0));
+            if (const JsonValue* expr = afk->get("expression"); expr != nullptr && expr->isObject()) {
+                c.hasExpression = true;
+                c.expression = *expr;
             }
         }
     }

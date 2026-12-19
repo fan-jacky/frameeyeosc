@@ -44,6 +44,10 @@ const CAPTURE_SECONDS_RANGE: std::ops::RangeInclusive<f64> = 0.5..=5.0;
 // ...and skips its first half second, while the eyes settle, unless the request says otherwise (at most all but
 // the last 0.2 s).
 pub const CAPTURE_SKIP: f64 = 0.5;
+// An AFK expression capture defaults to a 3 s countdown (skipped) followed by 1.5 s of averaging.
+pub const AFK_CAPTURE_SECONDS: f64 = 4.5;
+const AFK_CAPTURE_SECONDS_RANGE: std::ops::RangeInclusive<f64> = 0.5..=10.0;
+pub const AFK_CAPTURE_SKIP: f64 = 3.0;
 // What is logged, once, when config.json or the command line still asks for the ETVR output, which 0.10 removed.
 pub const ETVR_REMOVED: &str = "The ETVR output was removed in 0.10; sending to VRChat (output \"vrchat\") instead. \
     For VRCFaceTracking, use its LiveLink or FrameEyeOSC module (output \"livelink\" or \"frameeyeosc\"). \
@@ -456,6 +460,67 @@ pub struct Settings {
     pub lid_fit_open_right: Option<f32>,
     pub lid_fit_down_left: Option<f32>,
     pub lid_fit_down_right: Option<f32>,
+    /// When true and `afk_expression` is set, send that recorded expression whenever eye tracking stops (headset
+    /// removed) or sending is manually paused (`sending: false`), across all output modes.
+    pub afk_expression_enabled: bool,
+    /// Recorded AFK eye/face expression to send when tracking is lost or sending is paused.
+    pub afk_expression: Option<AfkExpression>,
+}
+
+/// A recorded eye/face expression sent when eye tracking is lost or sending is manually paused.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AfkExpression {
+    /// Left x/y, right x/y and combined x/y in -1..=1.
+    pub gaze: [f32; 6],
+    /// VRCFT eyelids [left, right] in 0..=1 (0 closed, 0.75 relaxed open, 1 widened).
+    pub lids: [f32; 2],
+    /// Eye camera squint [left, right] in 0..=1, when recorded with eye cameras.
+    #[serde(default)]
+    pub squint: [Option<f32>; 2],
+    /// Eye camera pupil dilation [left, right] in 0..=1, when recorded with eye cameras.
+    #[serde(default)]
+    pub pupil_dilation: [Option<f32>; 2],
+    /// Eye camera pupil diameter in mm [left, right], when recorded with eye cameras.
+    #[serde(default)]
+    pub pupil_diameter: [Option<f32>; 2],
+    /// Brows raised [left, right] in 0..=1, when recorded with `brow_from_widen`.
+    #[serde(default)]
+    pub brows: Option<[f32; 2]>,
+}
+
+impl AfkExpression {
+    pub fn validate(&self) -> Result<(), String> {
+        let all = self
+            .gaze
+            .iter()
+            .chain(&self.lids)
+            .chain(self.squint.iter().flatten())
+            .chain(self.pupil_dilation.iter().flatten())
+            .chain(self.pupil_diameter.iter().flatten())
+            .chain(self.brows.iter().flatten());
+        if !all.copied().all(f32::is_finite) {
+            return Err("afk_expression values must be finite numbers".into());
+        }
+        if !self.gaze.iter().all(|v| (-1.0..=1.0).contains(v)) {
+            return Err("afk_expression.gaze values must be between -1 and 1".into());
+        }
+        if !self.lids.iter().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("afk_expression.lids values must be between 0 and 1".into());
+        }
+        if !self.squint.iter().flatten().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("afk_expression.squint values must be between 0 and 1".into());
+        }
+        if !self.pupil_dilation.iter().flatten().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("afk_expression.pupil_dilation values must be between 0 and 1".into());
+        }
+        if !self.pupil_diameter.iter().flatten().all(|v| (0.0..=20.0).contains(v)) {
+            return Err("afk_expression.pupil_diameter values must be between 0 and 20".into());
+        }
+        if !self.brows.iter().flatten().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("afk_expression.brows values must be between 0 and 1".into());
+        }
+        Ok(())
+    }
 }
 
 /// One eye's fitted openness readings (Frame openness, before any scale).
@@ -541,6 +606,8 @@ impl Default for Settings {
             lid_fit_open_right: None,
             lid_fit_down_left: None,
             lid_fit_down_right: None,
+            afk_expression_enabled: false,
+            afk_expression: None,
         }
     }
 }
@@ -548,6 +615,19 @@ impl Default for Settings {
 impl Settings {
     pub fn port(&self) -> u16 {
         self.port.unwrap_or(self.output.default_port())
+    }
+
+    /// The recorded AFK expression to send right now, if enabled, recorded, and either paused or not tracking.
+    pub fn active_afk(&self, tracking: bool) -> Option<AfkExpression> {
+        (self.afk_expression_enabled && (!self.sending || !tracking))
+            .then_some(self.afk_expression)
+            .flatten()
+    }
+
+    /// Whether output streams stay open: either live sending is on, or a recorded AFK expression is enabled (so
+    /// pausing switches to the AFK expression rather than tearing down streams).
+    pub fn streams_enabled(&self) -> bool {
+        self.sending || (self.afk_expression_enabled && self.afk_expression.is_some())
     }
 
     /// What keeps extra_outputs from being used as written, for config_error: the list itself, and each entry that
@@ -737,8 +817,22 @@ impl Settings {
         if !self.lid_fit().iter().flatten().all(apart) {
             return Err("lid_fit_closed must be at least 0.1 below the open lid_fit_* values".into());
         }
+        if let Some(expr) = &self.afk_expression {
+            expr.validate()?;
+        }
         Ok(())
     }
+}
+
+/// A request from the panel to record the user's current eye/face expression for AFK mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AfkCapture {
+    /// A new id is a new request.
+    pub id: i64,
+    /// Total duration in seconds (sample time), including `skip`.
+    pub seconds: f64,
+    /// Countdown seconds skipped before averaging begins.
+    pub skip: f64,
 }
 
 /// A request from the panel to average the gaze for a moment while the user looks at a target.
@@ -762,6 +856,8 @@ struct Requests {
     /// `{"id": 3, "target": "center", "seconds": 2.0, "skip": 0.3}` (the last two optional). Read loosely, so a bad
     /// value never rejects the settings.
     gaze_capture: serde_json::Value,
+    /// `{"id": 1, "seconds": 4.5, "skip": 3.0}` (the last two optional). Read loosely like gaze_capture.
+    afk_capture: serde_json::Value,
 }
 
 impl Requests {
@@ -787,6 +883,19 @@ impl Requests {
             _ => (0, None),
         }
     }
+
+    /// The AFK expression capture request's id (0 without one) and the request itself.
+    fn afk_capture(&self) -> (i64, Option<AfkCapture>) {
+        let Some(id) = self.afk_capture.get("id").and_then(serde_json::Value::as_i64) else {
+            return (0, None);
+        };
+        let number = |key: &str| self.afk_capture.get(key).and_then(serde_json::Value::as_f64);
+        let seconds = number("seconds")
+            .unwrap_or(AFK_CAPTURE_SECONDS)
+            .clamp(*AFK_CAPTURE_SECONDS_RANGE.start(), *AFK_CAPTURE_SECONDS_RANGE.end());
+        let skip = number("skip").unwrap_or(AFK_CAPTURE_SKIP).clamp(0.0, seconds - 0.2);
+        (id, Some(AfkCapture { id, seconds, skip }))
+    }
 }
 
 /// What config.json asks for besides settings.
@@ -795,6 +904,8 @@ struct Asked {
     calibration_reset: i64,
     capture_id: i64,
     capture: Option<GazeCapture>,
+    afk_capture_id: i64,
+    afk_capture: Option<AfkCapture>,
     /// The lines to log for what it still asks for that was removed (ETVR_REMOVED, V1_REMOVED), each logged once per
     /// run.
     removed: Vec<&'static str>,
@@ -829,10 +940,13 @@ fn parse(text: &str) -> Result<(Settings, Asked), String> {
     (settings.extra_outputs, settings.extras_error) = parse_extras(written.get("extra_outputs"));
     let requests: Requests = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let (capture_id, capture) = requests.gaze_capture();
+    let (afk_capture_id, afk_capture) = requests.afk_capture();
     let asked = Asked {
         calibration_reset: requests.calibration_reset,
         capture_id,
         capture,
+        afk_capture_id,
+        afk_capture,
         removed,
     };
     Ok((settings, asked))
@@ -1014,6 +1128,7 @@ pub struct Reload {
     pub settings: Settings,
     pub reset_calibration: bool,
     pub gaze_capture: Option<GazeCapture>,
+    pub afk_capture: Option<AfkCapture>,
 }
 
 /// Watches the config file and merges it with the command line whenever it changes.
@@ -1026,10 +1141,11 @@ pub struct Config {
     // Modification time, size and inode; None while the file does not exist.
     stamp: Option<(i64, i64, u64, u64)>,
     last_check: Instant,
-    // calibration_reset and the gaze capture id from the last good read (0 without a file);
+    // calibration_reset, gaze capture id and AFK capture id from the last good read (0 without a file);
     // None until there has been one.
     reset: Option<i64>,
     capture_id: Option<i64>,
+    afk_capture_id: Option<i64>,
     // The lines about removed settings logged so far (log_removed), so each goes out once however often the file is
     // read again.
     logged: Vec<&'static str>,
@@ -1050,6 +1166,7 @@ impl Config {
             last_check: Instant::now(),
             reset: None,
             capture_id: None,
+            afk_capture_id: None,
             logged: Vec::new(),
             logged_extras: None,
         }
@@ -1082,6 +1199,7 @@ impl Config {
                 // Whatever the file asked for before this start is not repeated.
                 self.reset = Some(asked.as_ref().map_or(0, |asked| asked.calibration_reset));
                 self.capture_id = Some(asked.as_ref().map_or(0, |asked| asked.capture_id));
+                self.afk_capture_id = Some(asked.as_ref().map_or(0, |asked| asked.afk_capture_id));
                 Ok(settings)
             }
             Err(error) => {
@@ -1124,11 +1242,21 @@ impl Config {
                 let capture_id = asked.as_ref().map(|asked| asked.capture_id);
                 let new_capture = capture_id.is_some_and(|new| self.capture_id.is_some_and(|old| old != new));
                 self.capture_id = Some(capture_id.unwrap_or(0));
-                let gaze_capture = asked.and_then(|asked| asked.capture).filter(|_| new_capture);
+                let afk_id = asked.as_ref().map(|asked| asked.afk_capture_id);
+                let new_afk = afk_id.is_some_and(|new| self.afk_capture_id.is_some_and(|old| old != new));
+                self.afk_capture_id = Some(afk_id.unwrap_or(0));
+                let (gaze_capture, afk_capture) = match asked {
+                    Some(asked) => (
+                        asked.capture.filter(|_| new_capture),
+                        asked.afk_capture.filter(|_| new_afk),
+                    ),
+                    None => (None, None),
+                };
                 Some(Reload {
                     settings,
                     reset_calibration,
                     gaze_capture,
+                    afk_capture,
                 })
             }
             Err(error) => {
@@ -2012,5 +2140,36 @@ mod tests {
         assert_eq!(config.check().unwrap().settings.lid_open, 0.8);
         assert_eq!(config.error.as_deref(), Some("extra_outputs must be a list; no extra outputs used"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn afk_expression_validates_and_afk_capture_parses() {
+        let (settings, _) = merged("{}", &[]).unwrap();
+        assert!(!settings.afk_expression_enabled);
+        assert_eq!(settings.afk_expression, None);
+
+        let valid = r#"{
+            "afk_expression_enabled": true,
+            "afk_expression": {
+                "gaze": [0.0, -0.1, 0.0, -0.1, 0.0, -0.1],
+                "lids": [0.0, 0.0],
+                "squint": [0.2, null],
+                "brows": [0.1, 0.1]
+            },
+            "afk_capture": {"id": 5, "seconds": 4.5, "skip": 3.0}
+        }"#;
+        let (settings, asked) = parse(valid).unwrap();
+        settings.validate().unwrap();
+        assert!(settings.afk_expression_enabled);
+        let expr = settings.afk_expression.unwrap();
+        assert_eq!(expr.lids, [0.0, 0.0]);
+        assert_eq!(expr.squint, [Some(0.2), None]);
+        assert_eq!(expr.brows, Some([0.1, 0.1]));
+        assert_eq!(asked.afk_capture, Some(AfkCapture { id: 5, seconds: 4.5, skip: 3.0 }));
+
+        let bad_lid = r#"{"afk_expression": {"gaze": [0,0,0,0,0,0], "lids": [1.5, 0.0]}}"#;
+        assert!(merged(bad_lid, &[]).is_err());
+        let bad_gaze = r#"{"afk_expression": {"gaze": [2.0,0,0,0,0,0], "lids": [0.0, 0.0]}}"#;
+        assert!(merged(bad_gaze, &[]).is_err());
     }
 }

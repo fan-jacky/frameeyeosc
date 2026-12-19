@@ -24,6 +24,7 @@ struct UiText {
     // Status column
     const char* title;              ///< panel heading
     const char* badgeSending;       ///< sending
+    const char* badgeAfk;           ///< sending the recorded AFK expression
     const char* badgeWaiting;       ///< running, sending, but no eye data
     const char* badgePaused;        ///< sending is paused
     const char* badgeNotRunning;    ///< frameeyeosc is not running
@@ -831,6 +832,7 @@ struct UiText {
     const char* lidsBlinks;  ///< ...blinks and squints
     const char* lidsFine;  ///< ...how Valve's values are read ("Valve eyelids")
     const char* lidsBrows;  ///< ...the brows (raised with widening)
+    const char* lidsAfk;  ///< ...AFK expression (recorded face sent when paused or headset removed)
     const char* gazeMotion;  ///< the Gaze tab's sub-tabs: how the gaze moves (smoothing, deadzone)
     const char* gazeReach;  ///< ...how far it goes (the gaze scale, each eye on its own)
     const char* gazeGlitch;  ///< ...guarding against glitches (blinks, unreliable gaze, dropouts)
@@ -876,6 +878,24 @@ struct UiText {
     const char* browStrengthHint;  ///< ...its hint
     const char* browStrengthWeak;  ///< ...the slider's two ends
     const char* browStrengthStrong;
+    // Eyelids > AFK page
+    const char* rowAfkEnabled;
+    const char* afkEnabledHint;
+    const char* afkEnabledNote;
+    const char* rowAfkRecord;
+    const char* afkRecordHint;
+    const char* afkRecordBtn;
+    const char* afkRecordCancel;
+    const char* afkRecordClear;
+    const char* afkNotRecorded;
+    const char* afkCountdownFormat;   ///< e.g. "Hold your AFK face… %d"
+    const char* afkSampling;          ///< e.g. "Recording expression…"
+    const char* afkSaved;
+    const char* afkFailed;
+    const char* afkCancelled;
+    const char* afkSummaryTitle;
+    const char* afkSummaryLidsFormat; ///< e.g. "Eyelids L %.2f / R %.2f   Gaze (%+.2f, %+.2f)"
+    const char* afkKeybindNote;
     const char* rowLidVeto;  ///< the eyelid veto (eyecam-rec's lid_veto; its choices are widenSwitchOn / Off)...
     const char* lidVetoNote;  ///< ...what it does, under its choices (up to three lines)
     const char* blinkHint;  ///< the blink row: its hint

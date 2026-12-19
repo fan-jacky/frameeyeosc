@@ -54,9 +54,10 @@ pub struct Held {
     pub active: Option<ActiveType>,
 }
 
-/// What `extra` sends with these settings, if anything: nothing while it is off or can't be used, or sending is paused.
+/// What `extra` sends with these settings, if anything: nothing while it is off or can't be used, or sending is paused
+/// without an active AFK expression.
 fn stream(settings: &Settings, extra: &ExtraOutput) -> Option<Stream> {
-    let format = extra.usable().filter(|_| settings.sending)?;
+    let format = extra.usable().filter(|_| settings.streams_enabled())?;
     Some(Stream { format, target: target(settings, extra) })
 }
 
@@ -337,6 +338,30 @@ impl Extras {
                     } else {
                         continue;
                     }
+                }
+            }
+            if extra.output.addr().is_some() {
+                extra.sent.push_back(now);
+            }
+            while extra.sent.front().is_some_and(|time| now.duration_since(*time) >= RATE_WINDOW) {
+                extra.sent.pop_front();
+            }
+        }
+    }
+
+    /// Send an AFK expression sample immediately to every active extra (bypassing `max_rate` throttling).
+    pub fn send_afk(&mut self, now: Instant, feo: Option<&[u8]>, sample: &Sample) {
+        let active = self.active;
+        for extra in self.list.iter_mut().filter(|extra| extra.sending()) {
+            let Some(stream) = &extra.stream else { continue };
+            match stream.format {
+                ExtraFormat::Feo1 => match feo {
+                    Some(packet) => extra.output.send_datagram(packet),
+                    None => continue,
+                },
+                ExtraFormat::Osc => {
+                    let messages = osc_sample(sample, active, &mut extra.held);
+                    extra.send_osc(&messages);
                 }
             }
             if extra.output.addr().is_some() {

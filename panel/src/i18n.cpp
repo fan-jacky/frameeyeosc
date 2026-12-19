@@ -17,6 +17,7 @@ UiText makeJapanese() {
     UiText t {};
     t.title = "アイトラッキング";
     t.badgeSending = "送信中";
+    t.badgeAfk = "AFK 表情を送信中";
     t.badgeWaiting = "目のデータ待ち";
     t.badgePaused = "一時停止中";
     t.badgeNotRunning = "本体が動いていません";
@@ -814,6 +815,7 @@ UiText makeJapanese() {
     t.lidsBlinks = "まばたき・細め";
     t.lidsFine = "Valve のまぶた";
     t.lidsBrows = "眉";
+    t.lidsAfk = "AFK 表情";
     t.gazeMotion = "動き";
     t.gazeReach = "動く範囲";
     t.gazeGlitch = "乱れ対策";
@@ -862,6 +864,23 @@ UiText makeJapanese() {
     t.browStrengthHint = "アバターに合わせて";
     t.browStrengthWeak = "弱い";
     t.browStrengthStrong = "強い";
+    t.rowAfkEnabled = "AFK 表情を使う";
+    t.afkEnabledHint = "HMD を外したとき・一時停止中";
+    t.afkEnabledNote = "目の追跡が止まったとき（HMD を外したとき）や送信を一時停止したとき、記録した表情をすべての出力方式で送ります。";
+    t.rowAfkRecord = "いまの表情を記録";
+    t.afkRecordHint = "3 秒カウント後に 1.5 秒平均";
+    t.afkRecordBtn = "表情を記録";
+    t.afkRecordCancel = "中止";
+    t.afkRecordClear = "消去";
+    t.afkNotRecorded = "まだ記録されていません。「表情を記録」を押して、3 秒の間に寝顔などの表情を作って保ってください。";
+    t.afkCountdownFormat = "AFK 表情を作ってそのまま… %d";
+    t.afkSampling = "表情を記録しています…";
+    t.afkSaved = "AFK 表情を保存して有効にしました";
+    t.afkFailed = "記録できませんでした（目のデータがありません）";
+    t.afkCancelled = "記録を中止しました";
+    t.afkSummaryTitle = "記録中の AFK 表情";
+    t.afkSummaryLidsFormat = "まぶた 左 %.2f / 右 %.2f　視線 (%+.2f, %+.2f)";
+    t.afkKeybindNote = "キーバインド用コマンド: frameeyeosc-panel --action toggle-pause（一時停止/再開） / record-afk（記録）";
     t.rowLidVeto = "半目の読み直し（AI）";
     t.lidVetoNote = "横を見たときなどに開いた目が半目に読まれたら、小さな AI が見直して開いた目に戻します。"
                     "軽い細めも開いた目に戻ることがあります。まだ試しの機能です（作った人の目だけで学習しています）。";
@@ -1233,6 +1252,7 @@ UiText makeEnglish() {
     UiText t {};
     t.title = "Eye tracking";
     t.badgeSending = "Sending";
+    t.badgeAfk = "AFK expression";
     t.badgeWaiting = "Waiting for eye data";
     t.badgePaused = "Paused";
     t.badgeNotRunning = "frameeyeosc is not running";
@@ -2034,6 +2054,7 @@ UiText makeEnglish() {
     t.lidsBlinks = "Blinks & squint";
     t.lidsFine = "Valve eyelids";
     t.lidsBrows = "Brows";
+    t.lidsAfk = "AFK";
     t.gazeMotion = "Motion";
     t.gazeReach = "Reach";
     t.gazeGlitch = "Glitch guard";
@@ -2082,6 +2103,23 @@ UiText makeEnglish() {
     t.browStrengthHint = "Fit it to your avatar";
     t.browStrengthWeak = "Weak";
     t.browStrengthStrong = "Strong";
+    t.rowAfkEnabled = "Use AFK expression";
+    t.afkEnabledHint = "On tracking loss or pause";
+    t.afkEnabledNote = "Sends your recorded expression across all output modes whenever eye tracking stops (headset removed) or sending is paused.";
+    t.rowAfkRecord = "Record expression";
+    t.afkRecordHint = "3 s countdown, then 1.5 s sample";
+    t.afkRecordBtn = "Record AFK face";
+    t.afkRecordCancel = "Cancel";
+    t.afkRecordClear = "Clear";
+    t.afkNotRecorded = "Not recorded yet. Press Record, then hold your AFK face (e.g. eyes closed) during the 3 s countdown.";
+    t.afkCountdownFormat = "Hold your AFK face… %d";
+    t.afkSampling = "Recording expression…";
+    t.afkSaved = "Saved and enabled AFK expression";
+    t.afkFailed = "Recording failed (no eye data received)";
+    t.afkCancelled = "Recording cancelled";
+    t.afkSummaryTitle = "Recorded AFK expression";
+    t.afkSummaryLidsFormat = "Eyelids L %.2f / R %.2f   Gaze (%+.2f, %+.2f)";
+    t.afkKeybindNote = "SteamOS keybind: frameeyeosc-panel --action toggle-pause (pause/resume) or record-afk";
     t.rowLidVeto = "Half-shut check (AI)";
     t.lidVetoNote = "When an open eye reads as half shut (for example looking to the side), a small AI double-checks "
                     "and keeps it open. It may also open up a light squint. Experimental: trained on the developer's "

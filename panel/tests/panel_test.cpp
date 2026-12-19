@@ -893,8 +893,8 @@ void testBrowsPage(const FontSet& fonts) {
                     m.language = language;
                     if (!widen) m.config.root.set(key::kWiden, JsonValue::makeBool(false));
                     panel.render(m);
-                    // The four sub-tabs side by side in the bar, the others pressable, in order
-                    CHECK((lidsTabs(panel) == std::vector<int> {0, 1, 2}));
+                    // The five sub-tabs side by side in the bar, the others pressable, in order
+                    CHECK((lidsTabs(panel) == std::vector<int> {0, 1, 2, 4}));
                     std::vector<EyePanel::HitArea> tabs;
                     for (const EyePanel::HitArea& area : hits(panel, PanelAction::LidsPage)) {
                         if (area.y < 200) tabs.push_back(area);
@@ -970,12 +970,13 @@ void testLidsPages(const FontSet& fonts) {
                 const std::vector<uint8_t> plain = belowCard(basic);
                 EyePanel panel(fonts);
                 panel.setTab(PanelTab::Lids);
-                for (const LidsPage page : {LidsPage::Look, LidsPage::Blinks, LidsPage::Fine, LidsPage::Brows}) {
+                for (const LidsPage page :
+                     {LidsPage::Look, LidsPage::Blinks, LidsPage::Fine, LidsPage::Brows, LidsPage::Afk}) {
                     panel.setLidsPage(page);
                     panel.render(m);
-                    // The other three sub-tabs can be pressed
+                    // The other four sub-tabs can be pressed
                     std::vector<int> others;
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < 5; ++i) {
                         if (i != static_cast<int>(page)) others.push_back(i);
                     }
                     CHECK(lidsTabs(panel) == others);
@@ -1240,7 +1241,7 @@ void testLidsRemembered(const FontSet& fonts) {
     panel.render(m);
     // The first time: "Look"
     CHECK(panel.lidsPage() == LidsPage::Look);
-    CHECK((lidsTabs(panel) == std::vector<int> {1, 2, 3}));
+    CHECK((lidsTabs(panel) == std::vector<int> {1, 2, 3, 4}));
     CHECK(pressArg(panel, PanelAction::LidsPage, static_cast<int>(LidsPage::Fine)).action == PanelAction::None);
     CHECK(panel.lidsPage() == LidsPage::Fine && panel.tab() == PanelTab::Lids);
     panel.render(m);
@@ -1262,7 +1263,7 @@ void testLidsRemembered(const FontSet& fonts) {
     next.setLidsPage(LidsPage::Blinks);
     next.setTab(PanelTab::Lids);
     next.render(m);
-    CHECK((lidsTabs(next) == std::vector<int> {0, 2, 3}));
+    CHECK((lidsTabs(next) == std::vector<int> {0, 2, 3, 4}));
     CHECK(!hits(next, PanelAction::Step, key::kBlinkHoldMs).empty());
 }
 

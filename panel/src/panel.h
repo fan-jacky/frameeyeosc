@@ -184,6 +184,9 @@ enum class PanelAction {
     UserCalibNow,      ///< the prompt asking for the user calibration: "Do it now" opens the eye cameras tab (handled
                        ///< inside)
     UserCalibLater,    ///< ...its "Later" (handled inside)
+    AfkRecordStart,    ///< Eyelids > AFK: start the 3 s countdown + 1.5 s AFK expression capture
+    AfkRecordCancel,   ///< Eyelids > AFK: cancel an in-progress AFK expression capture
+    AfkClear,          ///< Eyelids > AFK: clear the recorded AFK expression and turn afk_expression_enabled off
 };
 
 /** The steps of "Other apps"' add / change flow (List = no flow, the list shows). */
@@ -1390,6 +1393,12 @@ private:
      * @param top where the page starts
      */
     void drawLidsBrows(const Pen& pen, const UiText& t, const SettingsView& v, double top);
+
+    /**
+     * The Eyelids tab's "AFK": enable/disable the recorded AFK expression, record a new one with a 3 s countdown,
+     * clear it, and view the recorded values and keybind commands.
+     */
+    void drawLidsAfk(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double top);
 
     /**
      * The Advanced tab.

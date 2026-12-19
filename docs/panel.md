@@ -40,7 +40,11 @@ Other apps on the Frame (a button on the controller, say) can press the panel's 
 ~/.local/bin/frameeyeosc-panel --action fit        # "Fit my eyes" / "Fit again" (about 20 s)
 ~/.local/bin/frameeyeosc-panel --action stop       # "Stop" for the fit or re-center running
 ~/.local/bin/frameeyeosc-panel --action relearn    # "Relearn my eyes" on the Eye cameras tab (about 30 s)
-~/.local/bin/frameeyeosc-panel --action open       # open the panel (as launching it a second time does)
+~/.local/bin/frameeyeosc-panel --action open          # open the panel (as launching it a second time does)
+~/.local/bin/frameeyeosc-panel --action pause         # pause sending (triggers AFK expression when enabled)
+~/.local/bin/frameeyeosc-panel --action resume        # resume live eye tracking
+~/.local/bin/frameeyeosc-panel --action toggle-pause  # toggle pause/resume (ideal for a SteamOS keybind)
+~/.local/bin/frameeyeosc-panel --action record-afk    # record your current expression as the AFK face (3 s countdown + 1.5 s sample)
 ```
 
 Each works like pressing the button (and only when the button could be pressed), with the dashboard closed too: the dots show as for the automatic re-center when the headset is put on, and the dashboard stays closed (opening it then stops the fit, as always). With the dashboard open, the panel switches to its Eye fit tab, where "Stop" is. The command prints one short line to stderr (for example `recenter: started` or `fit: busy (a fit is running; use --action stop)`) and exits with:

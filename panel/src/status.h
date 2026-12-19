@@ -42,6 +42,17 @@ struct GazeCaptureStatus {
     double rate = NAN;         ///< the tracker's rate over the capture (samples a second)
 };
 
+/** The latest AFK expression capture frameeyeosc reports. */
+struct AfkCaptureStatus {
+    bool present = false;
+    long long id = 0;
+    bool done = false;         ///< finished ("done"), else still capturing ("running")
+    bool hasExpression = false;
+    JsonValue expression;      ///< the recorded expression JSON object, ready to save to config.json
+    int samples = 0;
+    int received = 0;
+};
+
 /** The eye cameras as frameeyeosc uses them ("camera"; from eyecam-rec, only while it runs). */
 struct CameraStatus {
     bool known = false;             ///< "camera" is an object (null or missing: no eyecam-rec, or an older frameeyeosc)
@@ -89,6 +100,7 @@ struct EyeStatus {
     double maxProcessingMs = NAN;  ///< the longest frameeyeosc took over one sample in the last second (ms)
     double droppedRate = NAN;  ///< datagrams dropped in the last second because the network was too busy
     bool tracking = false;  ///< eye data is coming in
+    bool afkActive = false; ///< sending the recorded AFK expression right now
 
     bool hasRaw = false;
     Pair openness {};        ///< Frame openness, left / right
@@ -127,6 +139,7 @@ struct EyeStatus {
     std::vector<std::string> locked;  ///< config keys set on the command line
     JsonValue effective;              ///< the settings in effect (config keys)
     GazeCaptureStatus capture;        ///< the latest gaze capture
+    AfkCaptureStatus afkCapture;      ///< the latest AFK expression capture
     std::string lastError;            ///< the last problem frameeyeosc logged ("last_error"; "" = none, or an older one)
     double lastErrorTime = 0.0;       ///< ...when (Unix seconds)
 

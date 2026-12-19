@@ -55,13 +55,17 @@ enum class Code {
                        ///< cameras calibrate, with "calibrating" in the text (what frame-aux-shortcuts looks for)
 };
 
-/** The actions (more can follow: pause / resume sending, the eye cameras' calibration, the gaze dots). */
+/** The actions (more can follow: the eye cameras' calibration, the gaze dots). */
 enum class Action {
-    Recenter,  ///< the gaze re-center, as the "Re-center only" button (the middle dot, ~2.5 s)
-    Fit,       ///< the eye fit, as "Fit again" (~20 s)
-    Stop,      ///< stop a running fit or re-center, as its "Stop"
-    Open,      ///< open the panel, as a second launch does
-    Relearn,   ///< relearn the relaxed eyes on the eye cameras (~30 s), as "Relearn my eyes" on the Eye cameras tab
+    Recenter,    ///< the gaze re-center, as the "Re-center only" button (the middle dot, ~2.5 s)
+    Fit,         ///< the eye fit, as "Fit again" (~20 s)
+    Stop,        ///< stop a running fit, re-center or AFK recording, as its "Stop"
+    Open,        ///< open the panel, as a second launch does
+    Relearn,     ///< relearn the relaxed eyes on the eye cameras (~30 s), as "Relearn my eyes" on the Eye cameras tab
+    Pause,       ///< pause sending (sets sending=false; triggers AFK expression when enabled)
+    Resume,      ///< resume sending (sets sending=true)
+    TogglePause, ///< toggle sending between paused and active (for a single keybind)
+    RecordAfk,   ///< start recording the user's current face expression as the AFK expression
 };
 
 /**
@@ -95,6 +99,9 @@ struct State {
     bool camerasReady = false;
     /** The eye cameras are calibrating (eyecam::calibrationUnderWay): the fit buttons are grey meanwhile */
     bool camerasCalibrating = false;
+    bool sending = true;        ///< current sending flag (config/effective)
+    bool sendingLocked = false; ///< sending is locked on frameeyeosc's command line
+    bool afkRecording = false;  ///< an AFK expression recording is currently running
 };
 
 /** What the panel then does. */
@@ -105,6 +112,10 @@ enum class Effect {
     StopFit,        ///< stop the running one, as "Stop" does
     ShowPanel,      ///< open the dashboard on the panel, as a second launch does
     Relearn,        ///< send "relearn" to eyecam-rec, and answer with what it says (relearnAnswer)
+    Pause,          ///< set sending = false
+    Resume,         ///< set sending = true
+    StartAfkRecord, ///< start recording the AFK expression
+    StopAfkRecord,  ///< cancel an active AFK expression recording
 };
 
 /** The answer to a request, and what to do for it. */

@@ -164,6 +164,12 @@ constexpr const char* kLidFitDownLeft = "lid_fit_down_left";
 constexpr const char* kLidFitDownRight = "lid_fit_down_right";
 /** A request, not a setting: {"id": N, "target": "center"} asks frameeyeosc to average the gaze (eye fit). */
 constexpr const char* kGazeCapture = "gaze_capture";
+/** Send the recorded AFK expression when tracking stops or sending is paused. */
+constexpr const char* kAfkExpressionEnabled = "afk_expression_enabled";
+/** Recorded AFK expression object (gaze, lids, squint, pupils, brows), or null. */
+constexpr const char* kAfkExpression = "afk_expression";
+/** A request, not a setting: {"id": N, "seconds": 4.5, "skip": 3.0} asks frameeyeosc to record the AFK face. */
+constexpr const char* kAfkCapture = "afk_capture";
 constexpr const char* kCalibrationReset = "calibration_reset";
 constexpr const char* kLanguage = "language";
 constexpr const char* kUpdateCheck = "update_check";  ///< panel only: look for a new release on GitHub

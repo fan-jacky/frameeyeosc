@@ -14,9 +14,9 @@ mod replay;
 mod status;
 mod vrc_face;
 
-use capture::{Capture, CaptureResult, CaptureState};
+use capture::{AfkCaptureResult, AfkRecorder, Capture, CaptureResult, CaptureState};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use config::{ActiveType, Config, LidFit, OutputKind, Reload, Settings, Widen};
+use config::{ActiveType, AfkExpression, Config, LidFit, OutputKind, Reload, Settings, Widen};
 use eyecam_live::{Live, LiveReader};
 use memmap2::{MmapMut, MmapOptions};
 use osc::Value as OscType;
@@ -56,6 +56,9 @@ const LIVELINK_MAX_HZ: u32 = 50;
 // ahead) this often, so the module tells "no eye data" from "frameeyeosc gone" (it relaxes the eyes after a second
 // without packets). Every eye sample goes to it: the module takes in all queued packets and keeps the newest.
 const FEO_IDLE_INTERVAL: Duration = Duration::from_millis(500);
+// While an AFK expression is active (headset removed or sending paused), resend it this often across all outputs so
+// VRCFT modules stay connected and VRChat native eye tracking / avatar reloads keep the recorded expression.
+const AFK_SEND_INTERVAL: Duration = Duration::from_millis(500);
 // The eye server produces samples at ~90 Hz.
 const NOMINAL_DT: f32 = 1.0 / 90.0;
 // Gaps longer than this restart the filters instead of smearing across them.
@@ -4438,7 +4441,7 @@ fn pupil_messages(settings: &Settings, camera: &CameraValues) -> Vec<(String, Os
 /// OSC port (9000) on the LiveLink target's host. VRCFT runs next to VRChat, so that host is VRChat's PC: the Steam
 /// Link PC with "auto", else the host typed. The LiveLink port setting is VRCFT's, not VRChat's.
 fn pupil_stream(settings: &Settings) -> Option<(&str, u16)> {
-    (settings.sending && settings.output == OutputKind::LiveLink && settings.pupils_to_vrchat)
+    (settings.streams_enabled() && settings.output == OutputKind::LiveLink && settings.pupils_to_vrchat)
         .then(|| (settings.host.as_str(), OutputKind::Vrchat.default_port()))
 }
 
@@ -4540,7 +4543,7 @@ fn send_inactive(output: &mut Output, settings: &Settings) -> Result<(), Box<dyn
 /// Where VRChat is being told that eye tracking is active, if anywhere. When this changes,
 /// the old destination gets a final "inactive" so the avatar's eyes do not freeze.
 fn vrchat_stream(settings: &Settings) -> Option<(&str, u16, &str, ActiveType)> {
-    (settings.sending && settings.output == OutputKind::Vrchat).then(|| {
+    (settings.streams_enabled() && settings.output == OutputKind::Vrchat).then(|| {
         (settings.host.as_str(), settings.port(), settings.prefix.as_str(), settings.eye_tracking_active)
     })
 }
@@ -4585,7 +4588,7 @@ fn eyes_closed_amount(lids: [f32; 2]) -> f32 {
 /// Where Steam Link's avatar parameters are being sent to, if anywhere. When this changes while eye tracking runs,
 /// the old destination gets relaxed open eyes looking ahead (see `send_steamlink_neutral`).
 fn steamlink_stream(settings: &Settings) -> Option<(&str, u16)> {
-    (settings.sending && settings.output == OutputKind::Vrchat && settings.steamlink_params)
+    (settings.streams_enabled() && settings.output == OutputKind::Vrchat && settings.steamlink_params)
         .then(|| (settings.host.as_str(), settings.port()))
 }
 
@@ -4602,7 +4605,7 @@ fn send_steamlink_neutral(output: &mut Output) -> Result<(), Box<dyn Error>> {
 /// Where VRChat's own eye tracking input is being sent to, if anywhere. When this changes while eye tracking
 /// runs, the old destination gets relaxed open eyes looking ahead (see `send_native_neutral`).
 fn native_stream(settings: &Settings) -> Option<(&str, u16)> {
-    (settings.sending && settings.output == OutputKind::Vrchat && settings.native_eyes)
+    (settings.streams_enabled() && settings.output == OutputKind::Vrchat && settings.native_eyes)
         .then(|| (settings.host.as_str(), settings.port()))
 }
 
@@ -4638,7 +4641,7 @@ fn face_blob(sample: &Sample) -> [u8; vrc_face::LEN] {
 /// Where VRChat's Face Tracking input is being sent to, if anywhere. When this changes while eye tracking runs, the
 /// old destination gets a neutral blob (see `send_face_neutral`).
 fn face_stream(settings: &Settings) -> Option<(&str, u16)> {
-    (settings.sending && settings.output == OutputKind::Vrchat && settings.vrc_face_tracking)
+    (settings.streams_enabled() && settings.output == OutputKind::Vrchat && settings.vrc_face_tracking)
         .then(|| (settings.host.as_str(), settings.port()))
 }
 
@@ -4672,14 +4675,41 @@ impl Throttle {
 /// Where VRCFT's LiveLink module is being sent to, if anywhere. When this changes while eye tracking runs, the old
 /// destination gets a neutral packet (relaxed open eyes, straight ahead), since the module keeps the last values.
 fn livelink_stream(settings: &Settings) -> Option<(&str, u16)> {
-    (settings.sending && settings.output == OutputKind::LiveLink).then(|| (settings.host.as_str(), settings.port()))
+    (settings.streams_enabled() && settings.output == OutputKind::LiveLink)
+        .then(|| (settings.host.as_str(), settings.port()))
 }
 
 /// Where VRCFT's FrameEyeOSC module is being sent to, if anywhere. When this changes while eye tracking runs, the old
 /// destination gets a packet without TRACKING (relaxed open eyes, straight ahead) at once, instead of after the
 /// module's one-second timeout.
 fn feo_stream(settings: &Settings) -> Option<(&str, u16)> {
-    (settings.sending && settings.output == OutputKind::FrameEyeOsc).then(|| (settings.host.as_str(), settings.port()))
+    (settings.streams_enabled() && settings.output == OutputKind::FrameEyeOsc)
+        .then(|| (settings.host.as_str(), settings.port()))
+}
+
+/// Turn a recorded AFK expression into a Sample so every output formatter sends it identically to live tracking.
+fn afk_sample(expr: AfkExpression) -> Sample {
+    Sample {
+        openness: [0.0; 2],
+        openness_scaled: [0.0; 2],
+        raw_gaze: expr.gaze,
+        gaze: expr.gaze,
+        unscaled_gaze: expr.gaze,
+        lids: expr.lids,
+        reliable: [true; 2],
+        gaze_held: false,
+        camera: CameraValues {
+            squint: expr.squint,
+            pupil_dilation: expr.pupil_dilation,
+            pupil_diameter: expr.pupil_diameter,
+        },
+        lid_from: [LidFrom::EyeServer; 2],
+        closed_overruled: [false; 2],
+        cross_eye: false,
+        close_held: [false; 2],
+        brows: expr.brows,
+        pupil_open: [false; 2],
+    }
 }
 
 /// The sequence number in `counter`, which then moves on (wrapping).
@@ -4773,6 +4803,11 @@ struct Bridge {
     // The gaze capture the panel asked for, while it runs, and the latest one's result.
     capture: Option<Capture>,
     capture_result: Option<CaptureResult>,
+    // The AFK expression capture the panel asked for, while it runs, and the latest one's result.
+    afk_capture: Option<AfkRecorder>,
+    afk_capture_result: Option<AfkCaptureResult>,
+    // When the AFK expression was last sent out (for periodic keep-alive across all outputs).
+    afk_sent: Option<Instant>,
     // The panel's debug gaze dots and eye preview (only while gaze_debug_dots is on or the panel listens).
     dots: dots::DotStream,
     // When the last neutral Live Link packet went out.
@@ -4809,6 +4844,7 @@ impl Bridge {
             settings,
             reset_calibration,
             gaze_capture,
+            afk_capture,
         } = reload;
         if let Some(request) = gaze_capture {
             eprintln!("Gaze capture {} ({}) asked for", request.id, request.target);
@@ -4816,35 +4852,47 @@ impl Bridge {
             self.capture_result = Some(capture.result(CaptureState::Running));
             self.capture = Some(capture);
         }
+        if let Some(request) = afk_capture {
+            eprintln!("AFK expression capture {} asked for ({:.1}s, skip {:.1}s)", request.id, request.seconds, request.skip);
+            let recorder = AfkRecorder::new(request);
+            self.afk_capture_result = Some(recorder.result(CaptureState::Running));
+            self.afk_capture = Some(recorder);
+        }
+        let tracking = self.active_since.is_some();
+        let was_afk = self.settings.active_afk(tracking);
+        let now_afk = settings.active_afk(tracking);
+        let was_streaming = (tracking && self.settings.sending) || was_afk.is_some();
+        let now_streaming = (tracking && settings.sending) || now_afk.is_some();
+        let stopping = was_streaming && !now_streaming;
         let stream = vrchat_stream(&self.settings);
-        if self.active_since.is_some() && stream.is_some() && stream != vrchat_stream(&settings) {
+        if was_streaming && stream.is_some() && (stopping || stream != vrchat_stream(&settings)) {
             send_inactive(&mut self.output, &self.settings)?;
         }
-        if self.squint_out.contains(&true) && stream != vrchat_stream(&settings) {
+        if self.squint_out.contains(&true) && (stopping || stream != vrchat_stream(&settings)) {
             self.release_squint()?;
         }
-        if self.brow_out && vrchat_stream(&self.settings) != vrchat_stream(&settings) {
+        if self.brow_out && (stopping || vrchat_stream(&self.settings) != vrchat_stream(&settings)) {
             self.release_brows()?;
         }
         let stream = steamlink_stream(&self.settings);
-        if self.active_since.is_some() && stream.is_some() && stream != steamlink_stream(&settings) {
+        if was_streaming && stream.is_some() && (stopping || stream != steamlink_stream(&settings)) {
             send_steamlink_neutral(&mut self.output)?;
         }
         let stream = native_stream(&self.settings);
-        if self.active_since.is_some() && stream.is_some() && stream != native_stream(&settings) {
+        if was_streaming && stream.is_some() && (stopping || stream != native_stream(&settings)) {
             send_native_neutral(&mut self.output, &self.settings)?;
         }
         let stream = face_stream(&self.settings);
-        if self.active_since.is_some() && stream.is_some() && stream != face_stream(&settings) {
+        if was_streaming && stream.is_some() && (stopping || stream != face_stream(&settings)) {
             send_face_neutral(&mut self.output);
         }
         let stream = livelink_stream(&self.settings);
-        if self.active_since.is_some() && stream.is_some() && stream != livelink_stream(&settings) {
+        if was_streaming && stream.is_some() && (stopping || stream != livelink_stream(&settings)) {
             self.send_livelink_neutral();
         }
         let stream = feo_stream(&self.settings);
         let mut idle = None;
-        if self.active_since.is_some() && stream.is_some() && stream != feo_stream(&settings) {
+        if was_streaming && stream.is_some() && (stopping || stream != feo_stream(&settings)) {
             let packet = self.next_feo_idle();
             self.output.send_datagram(&packet);
             idle = Some(packet);
@@ -4852,9 +4900,18 @@ impl Bridge {
         // Each extra whose stream stops or changes gets its final message; for feo1 the same packet without TRACKING
         // as the main output's when that stops too (pausing), so the sequence moves on by one for all of them
         let (session, sequence) = (self.feo_session, &mut self.feo_sequence);
-        self.extras.apply(&settings, self.active_since.is_some(), &mut || {
+        if stopping {
+            let feo_packet = self
+                .extras
+                .wants_feo()
+                .then(|| idle.get_or_insert_with(|| feo_idle_packet(session, next_sequence(sequence))).to_vec());
+            self.extras.send_lost(feo_packet.as_deref());
+        }
+        self.extras.apply(&settings, was_streaming && !stopping, &mut || {
             idle.get_or_insert_with(|| feo_idle_packet(session, next_sequence(sequence))).to_vec()
         });
+        let target_changed = Target::of(&self.settings) != Target::of(&settings);
+        let output_changed = self.settings.output != settings.output;
         self.output.set_target(Target::of(&settings));
         self.output.set_lan_only(settings.lan_only);
         // Nothing to set back when the pupils stop going there: they just hold
@@ -4868,6 +4925,18 @@ impl Bridge {
             self.calibration.reset(settings.lid_open);
         }
         self.settings = settings;
+        let now_afk = self.settings.active_afk(tracking);
+        if let Some(expr) = now_afk {
+            if was_afk != Some(expr) || target_changed || output_changed {
+                if self.output.addr().is_some() {
+                    self.send_afk(expr)?;
+                } else {
+                    self.afk_sent = None;
+                }
+            }
+        } else {
+            self.afk_sent = None;
+        }
         Ok(())
     }
 
@@ -4944,6 +5013,7 @@ impl Bridge {
                 self.sent.push_back(now);
             }
             self.extras.send_sample(now, feo.as_deref(), &sample);
+            self.afk_sent = None;
         }
         self.received.push_back(now);
         for times in [&mut self.sent, &mut self.received] {
@@ -4960,6 +5030,19 @@ impl Bridge {
             let usable = sample.capture_usable();
             if capture.add(data.sample_time, gaze, eye_x, data.openness, sample.camera_open(), usable) {
                 self.finish_capture();
+            }
+        }
+        if let Some(recorder) = &mut self.afk_capture {
+            if recorder.add(
+                data.sample_time,
+                sample.gaze,
+                sample.lids,
+                sample.camera.squint,
+                sample.camera.pupil_dilation,
+                sample.camera.pupil_diameter,
+                sample.brows,
+            ) {
+                self.finish_afk_capture();
             }
         }
         self.latest = Some(sample);
@@ -4981,8 +5064,98 @@ impl Bridge {
         }
     }
 
+    /// End the running AFK expression capture, if it has waited too long for samples.
+    fn check_afk_capture(&mut self) {
+        if self.afk_capture.as_ref().is_some_and(AfkRecorder::timed_out) {
+            self.finish_afk_capture();
+        }
+    }
+
+    fn finish_afk_capture(&mut self) {
+        if let Some(recorder) = self.afk_capture.take() {
+            let result = recorder.result(CaptureState::Done);
+            eprintln!("{}", result.log_line());
+            self.afk_capture_result = Some(result);
+        }
+    }
+
+    /// Send the recorded AFK expression across whichever main output and extra outputs are enabled.
+    fn send_afk(&mut self, expr: AfkExpression) -> Result<(), Box<dyn Error>> {
+        let now = Instant::now();
+        let sample = afk_sample(expr);
+        let feo = (self.settings.output == OutputKind::FrameEyeOsc || self.extras.wants_feo()).then(|| {
+            let sequence = self.next_feo_sequence();
+            feo_packet(&sample, self.feo_session, sequence, feo::time_us(SystemTime::now()))
+        });
+        if self.settings.output == OutputKind::LiveLink {
+            self.output.send_datagram(&livelink_packet(&sample, livelink::time_of_day(SystemTime::now())));
+            self.livelink_neutral = Some(now);
+            if pupil_stream(&self.settings).is_some() {
+                let bits = self.pupil_bits.messages(&self.settings, pupil_dilation(&sample.camera), now);
+                for (addr, arg) in pupil_messages(&self.settings, &sample.camera).into_iter().chain(bits) {
+                    self.pupil_output.send(&addr, &[arg])?;
+                }
+            }
+        } else if let Some(packet) = feo.as_ref().filter(|_| self.settings.output == OutputKind::FrameEyeOsc) {
+            self.output.send_datagram(packet);
+            self.feo_idle = Some(now);
+        } else {
+            for (addr, arg) in osc_messages(&self.settings, &sample) {
+                self.output.send(&addr, &[arg])?;
+            }
+            for (addr, arg) in self.pupil_bits.messages(&self.settings, pupil_dilation(&sample.camera), now) {
+                self.output.send(&addr, &[arg])?;
+            }
+            for (addr, arg) in squint_release(&self.settings, self.squint_out, sample.camera.squint) {
+                self.output.send(&addr, &[arg])?;
+            }
+            self.squint_out = sample.camera.squint.map(|squint| squint.is_some());
+            for (addr, arg) in brow_release(&self.settings, self.brow_out, sample.brows) {
+                self.output.send(&addr, &[arg])?;
+            }
+            self.brow_out = sample.brows.is_some();
+            if native_stream(&self.settings).is_some() {
+                for (addr, args) in native_messages(&self.settings, sample.gaze, sample.lids) {
+                    self.output.send(&addr, &args)?;
+                }
+            }
+            if face_stream(&self.settings).is_some() {
+                self.output.send_blob(FACE_ADDRESS, &face_blob(&sample));
+            }
+        }
+        if self.output.addr().is_some() {
+            self.sent.push_back(now);
+        }
+        while self.sent.front().is_some_and(|time| time.elapsed() >= RATE_WINDOW) {
+            self.sent.pop_front();
+        }
+        self.extras.send_afk(now, feo.as_deref(), &sample);
+        self.afk_sent = Some(now);
+        Ok(())
+    }
+
+    /// Periodically resend the recorded AFK expression while AFK mode is active (headset removed or paused).
+    fn keep_afk_alive(&mut self) -> Result<(), Box<dyn Error>> {
+        let Some(expr) = self.settings.active_afk(self.active_since.is_some()) else {
+            return Ok(());
+        };
+        let due = self.afk_sent.is_none_or(|sent| sent.elapsed() >= AFK_SEND_INTERVAL);
+        if due {
+            self.send_afk(expr)?;
+        }
+        Ok(())
+    }
+
     fn on_lost(&mut self, reason: &str) -> Result<(), Box<dyn Error>> {
         eprintln!("Eye tracking stopped ({reason})");
+        if let Some(expr) = self.settings.active_afk(false) {
+            self.smoother.reset();
+            self.smoother.cross_eye.level = CrossEyeLevel::default();
+            self.active_since = None;
+            self.latest = None;
+            self.send_afk(expr)?;
+            return Ok(());
+        }
         if vrchat_stream(&self.settings).is_some() {
             send_inactive(&mut self.output, &self.settings)?;
         }
@@ -5083,8 +5256,11 @@ impl Bridge {
 
     /// While sending to VRCFT's LiveLink module without eye data (the headset off, the eye server stopped), keep
     /// sending it the neutral packet, so the module can start and does not log "connection lost" over and over.
-    /// Paused, nothing goes out.
+    /// Paused (without AFK expression), nothing goes out.
     fn keep_livelink_alive(&mut self) {
+        if self.settings.active_afk(self.active_since.is_some()).is_some() {
+            return;
+        }
         let due = self.livelink_neutral.is_none_or(|sent| sent.elapsed() >= LIVELINK_IDLE_INTERVAL);
         if self.active_since.is_none() && livelink_stream(&self.settings).is_some() && due {
             self.send_livelink_neutral();
@@ -5104,8 +5280,11 @@ impl Bridge {
     }
 
     /// While sending to VRCFT's FrameEyeOSC module, or to a feo1 extra, without eye data, keep telling it so (see
-    /// FEO_IDLE_INTERVAL): one packet for all of them. Paused, nothing goes out.
+    /// FEO_IDLE_INTERVAL): one packet for all of them. Paused (without AFK expression), nothing goes out.
     fn keep_feo_alive(&mut self) {
+        if self.settings.active_afk(self.active_since.is_some()).is_some() {
+            return;
+        }
         let due = self.feo_idle.is_none_or(|sent| sent.elapsed() >= FEO_IDLE_INTERVAL);
         let main = feo_stream(&self.settings).is_some();
         if self.active_since.is_none() && (main || self.extras.wants_feo()) && due {
@@ -5120,7 +5299,7 @@ impl Bridge {
     /// Look the extra outputs up again when due, refusing one whose address and port are the main output's or the
     /// pupils' ("same as main", "same as the pupils") or an earlier extra's ("duplicate").
     fn refresh_extras(&mut self) {
-        let main = self.output.addr().filter(|_| self.settings.sending);
+        let main = self.output.addr().filter(|_| self.settings.streams_enabled());
         let pupils = self.pupil_output.addr().filter(|_| pupil_stream(&self.settings).is_some());
         let taken: Vec<(SocketAddr, &'static str)> = main
             .map(|addr| (addr, "same as main"))
@@ -5144,7 +5323,11 @@ impl Bridge {
         // The FrameEyeOSC module gets the squint and pupils like VRChat directly
         let camera_out = vrchat || settings.output == OutputKind::FrameEyeOsc;
         let pupils = pupil_stream(settings).is_some();
-        let camera = self.latest.as_ref().map(|sample| sample.camera).unwrap_or_default();
+        let active_afk = settings.active_afk(self.active_since.is_some());
+        let afk_sample_val = active_afk.map(afk_sample);
+        let sent_sample = afk_sample_val.as_ref().or(self.latest.as_ref());
+        let camera = sent_sample.map(|sample| sample.camera).unwrap_or_default();
+        let live_camera = self.latest.as_ref().map(|sample| sample.camera).unwrap_or_default();
         let live = self.camera_live.as_ref();
         Status {
             version: 1,
@@ -5168,6 +5351,7 @@ impl Bridge {
             max_processing_ms,
             dropped_rate,
             tracking: self.active_since.is_some(),
+            afk_active: active_afk.is_some(),
             raw: self.latest.as_ref().map(|sample| RawValues {
                 openness: status::round(sample.openness),
                 openness_scaled: status::round(sample.openness_scaled),
@@ -5175,7 +5359,7 @@ impl Bridge {
                 gaze_left: pair(sample.raw_gaze, 0),
                 gaze_right: pair(sample.raw_gaze, 2),
             }),
-            sent: self.latest.as_ref().map(|sample| SentValues {
+            sent: sent_sample.map(|sample| SentValues {
                 lids: status::round(sample.lids),
                 lids_vrcft: status::round(sample.lids),
                 gaze: pair(sample.gaze, 4),
@@ -5206,13 +5390,14 @@ impl Bridge {
                 present: live.is_some_and(Live::present),
                 calib_state: live.map_or(0, |live| live.calib_state),
                 recalib_suggested: live.is_some_and(|live| live.recalib_suggested),
-                used: camera.squint.map(|squint| squint.is_some()),
-                pupil_used: camera.pupil_dilation.map(|dilation| dilation.is_some()),
+                used: live_camera.squint.map(|squint| squint.is_some()),
+                pupil_used: live_camera.pupil_dilation.map(|dilation| dilation.is_some()),
                 error: self.camera.error(),
             }),
             locked: &self.config.locked,
             effective: settings,
             gaze_capture: self.capture_result.as_ref(),
+            afk_capture: self.afk_capture_result.as_ref(),
             last_error: status::ERRORS.last(),
         }
     }
@@ -5339,6 +5524,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         received: VecDeque::new(),
         capture: None,
         capture_result: None,
+        afk_capture: None,
+        afk_capture_result: None,
+        afk_sent: None,
         dots: dots::DotStream::new(status::status_path().parent().unwrap_or(Path::new("/tmp"))),
         livelink_neutral: None,
         livelink_throttle: Throttle::default(),
@@ -5404,6 +5592,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             None => std::thread::sleep(POLL),
         }
         bridge.check_capture();
+        bridge.check_afk_capture();
+        bridge.keep_afk_alive()?;
         bridge.keep_livelink_alive();
         bridge.keep_feo_alive();
         if status_file.due() {
@@ -7421,6 +7611,9 @@ mod tests {
             received: VecDeque::new(),
             capture: None,
             capture_result: None,
+            afk_capture: None,
+            afk_capture_result: None,
+            afk_sent: None,
             dots: dots::DotStream::new(Path::new("/nonexistent")),
             livelink_neutral: None,
             livelink_throttle: Throttle::default(),
@@ -7446,6 +7639,7 @@ mod tests {
             settings: settings.clone(),
             reset_calibration: false,
             gaze_capture: None,
+            afk_capture: None,
         }
     }
 
@@ -12504,5 +12698,163 @@ mod tests {
             dump(&mut bridge, rows.len());
         }
         out.flush().unwrap();
+    }
+
+    #[test]
+    fn afk_expression_triggers_on_loss_and_pause_for_all_output_modes() {
+        let sleep = AfkExpression {
+            gaze: [0.0, -0.1, 0.0, -0.1, 0.0, -0.1],
+            lids: [0.0, 0.0],
+            squint: [Some(0.25), Some(0.25)],
+            pupil_dilation: [None, None],
+            pupil_diameter: [None, None],
+            brows: Some([0.15, 0.15]),
+        };
+
+        // 1. VRChat mode (including steamlink_params, native_eyes, vrc_face_tracking) + osc & feo1 extras
+        let (main_sock, main_port) = listener();
+        let (osc_sock, osc_port) = listener();
+        let (feo_sock, feo_port) = listener();
+        let vrchat = Settings {
+            output: OutputKind::Vrchat,
+            host: "127.0.0.1".into(),
+            port: Some(main_port),
+            steamlink_params: true,
+            native_eyes: true,
+            vrc_face_tracking: true,
+            lid_calibration: false,
+            afk_expression_enabled: true,
+            afk_expression: Some(sleep),
+            extra_outputs: vec![
+                extra(config::ExtraFormat::Osc, "127.0.0.1", osc_port),
+                extra(config::ExtraFormat::Feo1, "127.0.0.1", feo_port),
+            ],
+            ..settings()
+        };
+        let mut bridge = bridge_with(&vrchat);
+        bridge.on_sample(reading(1, [0.3, 0.2], [0.85, 0.85])).unwrap();
+        drain(&main_sock);
+        drain(&osc_sock);
+        drain(&feo_sock);
+
+        // Trigger via manual pause (sending: false)
+        let decode_any = |d: &Vec<u8>| -> (String, Vec<rosc::OscType>) {
+            let (_, OscPacket::Message(m)) = rosc::decoder::decode_udp(d).unwrap() else { panic!("not a message") };
+            (m.addr, m.args)
+        };
+        let paused = Settings { sending: false, ..vrchat.clone() };
+        bridge.apply(reload(&paused)).unwrap();
+        let msgs: Vec<_> = drain(&main_sock).iter().map(decode_any).collect();
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/EyeTrackingActive" && v == &[rosc::OscType::Bool(true)]));
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/v2/EyeLidLeft" && v == &[rosc::OscType::Float(0.0)]));
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/v2/EyeLidRight" && v == &[rosc::OscType::Float(0.0)]));
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/v2/EyeSquintLeft" && v == &[rosc::OscType::Float(0.25)]));
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/LeftEyeLid" && v == &[rosc::OscType::Float(1.0)]));
+        assert!(msgs.iter().any(|(a, v)| a == "/tracking/eye/EyesClosedAmount" && v == &[rosc::OscType::Float(1.0)]));
+        let face = msgs.iter().find(|(a, _)| a == "/tracking/face/v1").unwrap();
+        let rosc::OscType::Blob(blob) = &face.1[0] else { panic!("expected blob") };
+        assert_eq!((blob[8], blob[9]), (255, 255)); // both eyes closed in VRChat Face Tracking blob
+        assert!(bridge.status(None, None).afk_active);
+        // Extras also received AFK expression (osc with active true + closed lids; feo1 with TRACKING=true + closed lids)
+        let osc_msgs: Vec<_> = drain(&osc_sock).iter().map(|d| decode_osc(d)).collect();
+        assert!(osc_msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/EyeTrackingActive" && v == &[OscType::Bool(true)]));
+        assert!(osc_msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/v2/EyeLidLeft" && v == &[OscType::Float(0.0)]));
+        let feo_dgrams = drain(&feo_sock);
+        assert_eq!(feo_dgrams.len(), 1);
+        let ([fl, fr], _) = feo::tests::module_eyes(&feo_dgrams[0]).unwrap();
+        assert_eq!((fl.openness, fr.openness), (0.0, 0.0));
+
+        // Resume, then trigger via tracking loss (headset taken off)
+        bridge.apply(reload(&vrchat)).unwrap();
+        bridge.on_sample(reading(2, [0.3, 0.2], [0.85, 0.85])).unwrap();
+        drain(&main_sock);
+        drain(&osc_sock);
+        drain(&feo_sock);
+        bridge.on_lost("headset removed").unwrap();
+        let msgs: Vec<_> = drain(&main_sock).iter().map(decode_any).collect();
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/EyeTrackingActive" && v == &[rosc::OscType::Bool(true)]));
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/v2/EyeLidLeft" && v == &[rosc::OscType::Float(0.0)]));
+        assert!(bridge.status(None, None).afk_active);
+
+        // Turning AFK off while not tracking releases back to inactive / neutral
+        bridge.apply(reload(&Settings { afk_expression_enabled: false, ..vrchat.clone() })).unwrap();
+        let msgs: Vec<_> = drain(&main_sock).iter().map(decode_any).collect();
+        assert!(msgs.iter().any(|(a, v)| a == "/avatar/parameters/FT/EyeTrackingActive" && v == &[rosc::OscType::Bool(false)]));
+        assert!(!bridge.status(None, None).afk_active);
+
+        // 2. LiveLink mode on tracking loss and pause
+        let (ll_sock, ll_port) = listener();
+        let ll = Settings {
+            output: OutputKind::LiveLink,
+            host: "127.0.0.1".into(),
+            port: Some(ll_port),
+            pupils_to_vrchat: false,
+            lid_calibration: false,
+            afk_expression_enabled: true,
+            afk_expression: Some(sleep),
+            ..settings()
+        };
+        let mut ll_bridge = bridge_with(&ll);
+        ll_bridge.on_sample(reading(1, [0.3, 0.2], [0.85, 0.85])).unwrap();
+        drain(&ll_sock);
+        ll_bridge.on_lost("headset removed").unwrap();
+        let dgrams = drain(&ll_sock);
+        assert_eq!(dgrams.len(), 1);
+        let [l, r] = livelink::tests::module_eyes(&dgrams[0]).unwrap();
+        assert_eq!((l.0, r.0), (0.0, 0.0)); // openness 0 = closed eyes
+
+        // 3. FrameEyeOSC mode on pause
+        let (f_sock, f_port) = listener();
+        let feo_cfg = Settings {
+            output: OutputKind::FrameEyeOsc,
+            host: "127.0.0.1".into(),
+            port: Some(f_port),
+            lid_calibration: false,
+            afk_expression_enabled: true,
+            afk_expression: Some(sleep),
+            ..settings()
+        };
+        let mut f_bridge = bridge_with(&feo_cfg);
+        f_bridge.on_sample(reading(1, [0.3, 0.2], [0.85, 0.85])).unwrap();
+        drain(&f_sock);
+        f_bridge.apply(reload(&Settings { sending: false, ..feo_cfg.clone() })).unwrap();
+        let dgrams = drain(&f_sock);
+        assert_eq!(dgrams.len(), 1);
+        let ([fl, fr], _) = feo::tests::module_eyes(&dgrams[0]).unwrap();
+        assert_eq!((fl.openness, fr.openness), (0.0, 0.0));
+        assert_eq!((fl.squint, fr.squint), (0.25, 0.25));
+        assert_eq!(feo::tests::module_brows(&dgrams[0]), [Some([0.15, 0.15, 0.0, 0.0]), Some([0.15, 0.15, 0.0, 0.0])]);
+    }
+
+    #[test]
+    fn afk_capture_records_processed_expression_even_when_paused() {
+        let (sock, port) = listener();
+        let cfg = Settings {
+            output: OutputKind::Vrchat,
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            sending: false,
+            lid_calibration: false,
+            raw: true,
+            ..settings()
+        };
+        let mut bridge = bridge_with(&cfg);
+        bridge
+            .apply(Reload {
+                settings: cfg.clone(),
+                reset_calibration: false,
+                gaze_capture: None,
+                afk_capture: Some(config::AfkCapture { id: 1, seconds: 0.5, skip: 0.2 }),
+            })
+            .unwrap();
+        for i in 0..=60 {
+            bridge.on_sample(reading(i, [0.0, 0.0], [0.15, 0.15])).unwrap();
+        }
+        assert!(drain(&sock).is_empty());
+        let st = bridge.status(None, None);
+        let cap = st.afk_capture.unwrap();
+        assert_eq!((cap.id, cap.state), (1, CaptureState::Done));
+        let expr = cap.expression.unwrap();
+        assert_eq!(expr.lids, [0.0, 0.0]);
     }
 }

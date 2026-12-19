@@ -40,6 +40,15 @@ struct AppsView {
     bool menuBusy = false;                   ///< the Konsole opened for the installer's menu is still open
 };
 
+/** AFK expression recording session state as shown on the Eyelids > AFK page. */
+struct AfkRecordView {
+    bool active = false;
+    double countdownSec = 0.0;   ///< seconds left before sampling starts (> 0 during 3..2..1 countdown)
+    bool sampling = false;       ///< true while frameeyeosc is averaging samples
+    std::string outcome;         ///< "", "saved", "failed", "cancelled"
+    std::string error;           ///< detail if failed
+};
+
 /** Everything one frame of the panel is drawn from. */
 struct PanelModel {
     ConfigFile config;           ///< config.json as last read
@@ -68,6 +77,7 @@ struct PanelModel {
     std::string moduleLinkError; ///< why the Output tab's module link didn't open the browser ("" = none; its own
                                  ///< line under the link, never the eye cameras' setup's eyecam.spawnError)
     eye_rate::View eyeRate;      ///< SteamVR's eye camera speed (the left column's "Set 90", "Having trouble"'s row)
+    AfkRecordView afkRecord;     ///< AFK expression recording countdown and status (Eyelids > AFK)
 };
 
 /**

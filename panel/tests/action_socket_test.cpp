@@ -114,10 +114,14 @@ void testNames() {
     CHECK(parseAction("stop", action) && action == Action::Stop);
     CHECK(parseAction("open", action) && action == Action::Open);
     CHECK(parseAction("relearn", action) && action == Action::Relearn);
+    CHECK(parseAction("pause", action) && action == Action::Pause);
+    CHECK(parseAction("resume", action) && action == Action::Resume);
+    CHECK(parseAction("toggle-pause", action) && action == Action::TogglePause);
+    CHECK(parseAction("record-afk", action) && action == Action::RecordAfk);
     CHECK(!parseAction("bogus", action) && !parseAction("", action) && !parseAction("Recenter", action) &&
           !parseAction("fit ", action));
     CHECK(std::string(actionName(Action::Recenter)) == "recenter");
-    CHECK(actionNames() == "recenter|fit|stop|relearn|open");
+    CHECK(actionNames() == "recenter|fit|stop|relearn|open|pause|resume|toggle-pause|record-afk");
 }
 
 void testDecide() {
@@ -244,6 +248,32 @@ void testDecide() {
     d = decide(Action::Open, State());
     CHECK(d.code == Code::Accepted && d.effect == Effect::ShowPanel);
     CHECK(decide(Action::Open, fitting).code == Code::Accepted);
+
+    // Pause / resume / toggle-pause
+    State sending = ready;
+    sending.sending = true;
+    CHECK(decide(Action::Pause, sending).effect == Effect::Pause);
+    CHECK(decide(Action::Resume, sending).effect == Effect::Resume);
+    CHECK(decide(Action::TogglePause, sending).effect == Effect::Pause);
+    State paused = ready;
+    paused.sending = false;
+    CHECK(decide(Action::TogglePause, paused).effect == Effect::Resume);
+    State lockedSending = ready;
+    lockedSending.sendingLocked = true;
+    CHECK(decide(Action::Pause, lockedSending).code == Code::Locked);
+    CHECK(decide(Action::Resume, lockedSending).code == Code::Locked);
+    CHECK(decide(Action::TogglePause, lockedSending).code == Code::Locked);
+
+    // Record AFK expression and stop while recording
+    CHECK(decide(Action::RecordAfk, ready).effect == Effect::StartAfkRecord);
+    State recBusy = ready;
+    recBusy.afkRecording = true;
+    CHECK(decide(Action::RecordAfk, recBusy).code == Code::BusyFit);
+    CHECK(decide(Action::Stop, recBusy).effect == Effect::StopAfkRecord);
+    CHECK(decide(Action::RecordAfk, State()).code == Code::NoFrameeyeosc);
+    State noEyes = ready;
+    noEyes.tracking = false;
+    CHECK(decide(Action::RecordAfk, noEyes).code == Code::NoEyeData);
     // The fixed numbers other apps rely on
     CHECK(static_cast<int>(Code::Accepted) == 0 && static_cast<int>(Code::Usage) == 1 &&
           static_cast<int>(Code::NotRunning) == 2 && static_cast<int>(Code::NoAnswer) == 3 &&
@@ -310,11 +340,11 @@ void testCommandWithoutPanel() {
     std::string line;
     // Bad arguments and unknown actions: 1, without connecting
     CHECK(runCommand({"--action"}, "unused.sock", 100, line) == 1);
-    CHECK(line == "action: bad arguments (usage: frameeyeosc-panel --action recenter|fit|stop|relearn|open)");
+    CHECK(line == "action: bad arguments (usage: frameeyeosc-panel --action " + actionNames() + ")");
     CHECK(runCommand({"--action", "fit", "extra"}, "unused.sock", 100, line) == 1);
     CHECK(runCommand({"--version", "--action", "fit"}, "unused.sock", 100, line) == 1);
     CHECK(runCommand({"--action", "bogus"}, "unused.sock", 100, line) == 1);
-    CHECK(line == "bogus: unknown action (use recenter|fit|stop|relearn|open)");
+    CHECK(line == "bogus: unknown action (use " + actionNames() + ")");
     // ...rejected before connecting: a listening socket sees no connection at all
     {
         const std::string probe = testPath("probe");

@@ -29,6 +29,10 @@ constexpr Named kActions[] = {
     {Action::Stop, "stop"},
     {Action::Relearn, "relearn"},
     {Action::Open, "open"},
+    {Action::Pause, "pause"},
+    {Action::Resume, "resume"},
+    {Action::TogglePause, "toggle-pause"},
+    {Action::RecordAfk, "record-afk"},
 };
 
 /** The longest action name echoed back in a line (whatever was typed). */
@@ -107,10 +111,30 @@ std::string actionNames() {
 Decision decide(Action action, const State& state) {
     switch (action) {
         case Action::Stop:
+            if (state.afkRecording) return {Code::Accepted, "stopped the AFK recording", Effect::StopAfkRecord};
             if (!state.fitActive) return {Code::NothingToStop, "nothing to stop", Effect::None};
             return {Code::Accepted, std::string("stopped the ") + (state.fitIsRecenter ? "re-center" : "eye fit"),
                     Effect::StopFit};
         case Action::Open: return {Code::Accepted, "panel shown", Effect::ShowPanel};
+        case Action::Pause:
+            if (state.sendingLocked) return {Code::Locked, "locked (sending is set on frameeyeosc's command line)", Effect::None};
+            return {Code::Accepted, "paused", Effect::Pause};
+        case Action::Resume:
+            if (state.sendingLocked) return {Code::Locked, "locked (sending is set on frameeyeosc's command line)", Effect::None};
+            return {Code::Accepted, "resumed", Effect::Resume};
+        case Action::TogglePause:
+            if (state.sendingLocked) return {Code::Locked, "locked (sending is set on frameeyeosc's command line)", Effect::None};
+            return state.sending ? Decision {Code::Accepted, "paused", Effect::Pause}
+                                 : Decision {Code::Accepted, "resumed", Effect::Resume};
+        case Action::RecordAfk:
+            if (state.afkRecording) return {Code::BusyFit, "busy (AFK recording is already running; use --action stop)", Effect::None};
+            if (state.fitActive && state.fitIsRecenter) {
+                return {Code::BusyRecenter, "busy (a re-center is running; use --action stop)", Effect::None};
+            }
+            if (state.fitActive) return {Code::BusyFit, "busy (a fit is running; use --action stop)", Effect::None};
+            if (!state.running) return {Code::NoFrameeyeosc, "frameeyeosc is not running", Effect::None};
+            if (!state.tracking) return {Code::NoEyeData, "no eye data (is the headset on?)", Effect::None};
+            return {Code::Accepted, "started (hold your AFK expression)", Effect::StartAfkRecord};
         case Action::Recenter:
         case Action::Fit:
         case Action::Relearn:

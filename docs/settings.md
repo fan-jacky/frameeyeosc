@@ -12,7 +12,9 @@ Settings are in `~/.config/frameeyeosc/config.json`. The panel writes it, and yo
 
 | Key | Option | Default | What it does |
 |---|---|---|---|
-| `sending` | | `true` | `false` pauses sending (in VRChat mode `EyeTrackingActive=false` is sent once, as `eye_tracking_active` says; in LiveLink mode relaxed open eyes looking ahead) |
+| `sending` | | `true` | `false` pauses sending (when `afk_expression_enabled` is `true` and an `afk_expression` is recorded, sends that AFK expression instead; otherwise in VRChat mode `EyeTrackingActive=false` is sent once, and in LiveLink mode relaxed open eyes looking ahead) |
+| `afk_expression_enabled` | | `false` | When `true` and `afk_expression` is recorded, send the recorded AFK expression whenever eye tracking stops (headset removed) or sending is manually paused (`sending: false`), across all output modes (`vrchat`, `livelink`, `frameeyeosc`, and `extra_outputs`). Switched on Eyelids › AFK |
+| `afk_expression` | | `null` | Recorded eye/face expression (`gaze`, `lids`, optional `squint`, `pupil_dilation`, `pupil_diameter`, `brows`) captured from your own face via Eyelids › AFK › "Record AFK face" or `frameeyeosc-panel --action record-afk` |
 | `output` | `--output` | `"vrchat"` | `"vrchat"` sends avatar parameters to VRChat, `"livelink"` sends Live Link Face packets to VRCFaceTracking's LiveLink module, `"frameeyeosc"` sends to VRCFaceTracking's FrameEyeOSC module. `"etvr"`, the ETVR mode removed in 0.10, is read as `"vrchat"` (see [Going back to an earlier release](update.md#going-back-to-an-earlier-release)) |
 | `host` | `--target` | `"auto"` | `"auto"` = the PC Steam Link is streaming from, else an IP address or host name without a port |
 | `port` | `--port`, `--target` | `null` | `null` = 9000 for `vrchat`, 11111 for `livelink`, 11112 for `frameeyeosc` |

@@ -1134,7 +1134,7 @@ PanelHit EyePanel::pointerDown(double x, double y, double now) {
             return {};
         case PanelAction::LidsPage:
             // (from the eye cameras tab's pointer to the widening slider too: the tab opens on it)
-            if (hit.arg < 0 || hit.arg > static_cast<int>(LidsPage::Brows)) return {};
+            if (hit.arg < 0 || hit.arg > static_cast<int>(LidsPage::Afk)) return {};
             setTab(PanelTab::Lids);
             setLidsPage(static_cast<LidsPage>(hit.arg));
             closeAppsList();
@@ -2003,15 +2003,28 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
 
     // Badge: a symbol and a word, never color alone
     {
-        enum class Kind { Sending, Waiting, Paused, NotRunning };
+        enum class Kind { Sending, Afk, Waiting, Paused, NotRunning };
         Kind kind = Kind::NotRunning;
-        if (s.running) kind = !s.sending ? Kind::Paused : (s.tracking ? Kind::Sending : Kind::Waiting);
+        if (s.running) {
+            if (s.afkActive) {
+                kind = Kind::Afk;
+            } else {
+                kind = !s.sending ? Kind::Paused : (s.tracking ? Kind::Sending : Kind::Waiting);
+            }
+        }
         const char* label = kind == Kind::Sending   ? t.badgeSending
+                            : kind == Kind::Afk     ? t.badgeAfk
                             : kind == Kind::Waiting ? t.badgeWaiting
                             : kind == Kind::Paused  ? t.badgePaused
                                                     : t.badgeNotRunning;
-        const Color fill = kind == Kind::Sending ? kSuccessTint : (kind == Kind::NotRunning ? kDangerTint : kControl);
-        const Color fg = kind == Kind::Sending ? kSuccess : (kind == Kind::NotRunning ? kDanger : kTextMuted);
+        const Color fill = kind == Kind::Sending      ? kSuccessTint
+                           : kind == Kind::Afk        ? kAccentTint
+                           : kind == Kind::NotRunning ? kDangerTint
+                                                      : kControl;
+        const Color fg = kind == Kind::Sending      ? kSuccess
+                         : kind == Kind::Afk        ? kAccent
+                         : kind == Kind::NotRunning ? kDanger
+                                                    : kTextMuted;
         const double y = 84;
         const double h = 40;
         const double size = fitSize(pen, label, 18, 13, x1 - x0 - 56, true);
@@ -2021,6 +2034,7 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         const double iy = y + h / 2;
         switch (kind) {
             case Kind::Sending: drawDot(cr, ix, iy, 6.5, fg); break;
+            case Kind::Afk: drawDot(cr, ix, iy, 6.5, fg); break;
             case Kind::Waiting: drawRing(cr, ix, iy, 5.5, 2.5, fg); break;
             case Kind::Paused:
                 fillRounded(pen, ix - 6, iy - 7, 4, 14, 1, fg);
@@ -2129,6 +2143,7 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
 
     // Eyelids: a thin gray bar for the raw value, a thick accent bar for the sent value
     const bool live = s.running && s.tracking;
+    const bool sentLive = s.running && (s.tracking || s.afkActive);
     const double lidsTitleRight = x0 + pen.text(x0, 282 + dy, t.lidsTitle, 15, kTextMuted, true);
     {
         const double sentW = pen.measure(t.legendSent, 14, false);
@@ -2163,7 +2178,7 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         const double barX = x0 + 30;
         const double barW = x1 - 58 - barX;
         const double raw = live && s.hasRaw ? s.opennessScaled.v[eye] : NAN;
-        const double sent = live && s.hasSent ? s.lids.v[eye] : NAN;
+        const double sent = sentLive && s.hasSent ? s.lids.v[eye] : NAN;
         // Raw (thin)
         fillRounded(pen, barX, top + 4, barW, 10, 5, kBg);
         if (std::isfinite(raw)) fillRounded(pen, barX, top + 4, std::max(10.0, barW * std::clamp(raw, 0.0, 1.0)), 10, 5, kTextMuted);
@@ -2201,7 +2216,7 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         const double cx = bx + box / 2;
         const double cy = by + box / 2;
         const bool hasRaw = live && s.hasRaw && raw.valid();
-        const bool hasSent = live && s.hasSent && sent.valid();
+        const bool hasSent = sentLive && s.hasSent && sent.valid();
         const double scale = box / 164;
         fillRounded(pen, bx, by, box, box, 12, kBg);
         pen.color(kDivider, hasRaw || hasSent ? 1.0 : 0.0);
@@ -2295,7 +2310,7 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         const double by = 444 + g;
         gazePad(bx, by, box, s.gaze, s.sentGaze, kAccent);
         const bool hasRaw = live && s.hasRaw && s.gaze.valid();
-        const bool hasSent = live && s.hasSent && s.sentGaze.valid();
+        const bool hasSent = sentLive && s.hasSent && s.sentGaze.valid();
         const double lx = bx + box + 18;
         // The legend beside the box, its four lines closer together when moved down (above the bottom row, or the
         // eye cameras' setup there)
@@ -4246,11 +4261,11 @@ void EyePanel::drawEyeFitLids(const Pen& pen, const UiText& t, const SettingsVie
 }
 
 void EyePanel::drawLids(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v) {
-    // Four sub-tabs where the Advanced tab has its own (the first time "Look", then the one open last)
-    const LidsPage pages[4] = {LidsPage::Look, LidsPage::Blinks, LidsPage::Fine, LidsPage::Brows};
-    const char* labels[4] = {t.lidsLook, t.lidsBlinks, t.lidsFine, t.lidsBrows};
+    // Five sub-tabs where the Advanced tab has its own (the first time "Look", then the one open last)
+    const LidsPage pages[5] = {LidsPage::Look, LidsPage::Blinks, LidsPage::Fine, LidsPage::Brows, LidsPage::Afk};
+    const char* labels[5] = {t.lidsLook, t.lidsBlinks, t.lidsFine, t.lidsBrows, t.lidsAfk};
     std::vector<Option> options;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         options.push_back({labels[i], {PanelAction::LidsPage, nullptr, static_cast<int>(pages[i])}});
     }
     drawPageSwitch(pen, kSubTabY, kSubTabH, options, static_cast<int>(lidsPage_), -1);
@@ -4260,6 +4275,137 @@ void EyePanel::drawLids(const Pen& pen, const UiText& t, const PanelModel& m, co
         case LidsPage::Blinks: drawLidsBlinks(pen, t, m, v, kAdvPageTop); break;
         case LidsPage::Fine: drawLidsDetails(pen, t, m, v, kAdvPageTop); break;
         case LidsPage::Brows: drawLidsBrows(pen, t, v, kAdvPageTop); break;
+        case LidsPage::Afk: drawLidsAfk(pen, t, m, v, kAdvPageTop); break;
+    }
+}
+
+void EyePanel::drawLidsAfk(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double top) {
+    const double cy = (kRowH - kControlH) / 2;
+    double y = top;
+    const JsonValue expr = v.value(key::kAfkExpression);
+    const bool hasExpr = expr.isObject();
+    const bool enabled = v.flag(key::kAfkExpressionEnabled);
+    // 1. Enable / disable AFK expression
+    {
+        const bool locked = v.locked(key::kAfkExpressionEnabled);
+        drawRowLabel(pen, t, y, kRowH, t.rowAfkEnabled, t.afkEnabledHint, locked);
+        drawSegmented(pen, kControlX, y + cy, 300, kControlH,
+                      {{t.widenSwitchOn, {PanelAction::SetBool, key::kAfkExpressionEnabled, 1}, hasExpr && !locked},
+                       {t.widenSwitchOff, {PanelAction::SetBool, key::kAfkExpressionEnabled, 0}, !locked}},
+                      (enabled && hasExpr) ? 0 : 1, 20, locked);
+        double baseline = y + kRowH + 12;
+        for (const std::string& line : wrapText(pen, t.afkEnabledNote, 14, false, kInnerRight - kControlX, 3)) {
+            pen.text(kControlX, baseline, line, 14, kTextMuted);
+            baseline += 19;
+        }
+        y = baseline - 7;
+        drawRowDivider(pen, y);
+    }
+    // 2. Record / Cancel / Clear
+    {
+        const AfkRecordView& rec = m.afkRecord;
+        drawRowLabel(pen, t, y, kRowH, t.rowAfkRecord, t.afkRecordHint, false);
+        const double by = y + cy;
+        if (rec.active) {
+            const double cancelW = 130;
+            drawButton(pen, kInnerRight - cancelW, by, cancelW, kControlH, t.afkRecordCancel,
+                       {PanelAction::AfkRecordCancel, nullptr, 0}, true, false, 18);
+            std::string status;
+            if (rec.sampling) {
+                status = t.afkSampling;
+            } else {
+                char buf[128];
+                const int secs = std::max(1, static_cast<int>(std::ceil(rec.countdownSec)));
+                std::snprintf(buf, sizeof(buf), t.afkCountdownFormat, secs);
+                status = buf;
+            }
+            const double room = kInnerRight - cancelW - 14 - kControlX;
+            const double size = fitSize(pen, status, 19, 13, room, true);
+            pen.text(kControlX, centerBaseline(by, kControlH, size), status, size, kAccent, true);
+        } else {
+            const bool fitRunning = m.fit.phase == gaze_fit::Phase::Settling ||
+                                    m.fit.phase == gaze_fit::Phase::Capturing ||
+                                    m.fit.phase == gaze_fit::Phase::Reopen;
+            const bool canRecord = m.status.running && m.status.tracking && !fitRunning;
+            const double recW = hasExpr ? 240 : 300;
+            drawButton(pen, kControlX, by, recW, kControlH, t.afkRecordBtn,
+                       {PanelAction::AfkRecordStart, nullptr, 0}, canRecord, true, 19);
+            if (hasExpr) {
+                const double clearX = kControlX + recW + 14;
+                const double clearW = std::min(150.0, kInnerRight - clearX);
+                drawButton(pen, clearX, by, clearW, kControlH, t.afkRecordClear,
+                           {PanelAction::AfkClear, nullptr, 0}, true, false, 18);
+            }
+        }
+        y += kRowH + 8;
+        if (!rec.active && !rec.outcome.empty()) {
+            const char* msg = rec.outcome == "saved"       ? t.afkSaved
+                              : rec.outcome == "cancelled" ? t.afkCancelled
+                                                           : t.afkFailed;
+            const Color color = rec.outcome == "saved"       ? kSuccess
+                                : rec.outcome == "cancelled" ? kTextMuted
+                                                             : kDanger;
+            const double size = fitSize(pen, msg, 15, 11, kInnerRight - kControlX, true);
+            pen.text(kControlX, y + 6, msg, size, color, rec.outcome != "cancelled");
+            y += 22;
+        }
+        drawRowDivider(pen, y);
+    }
+    // 3. Recorded expression summary card
+    y += 14;
+    if (hasExpr) {
+        double lidL = 0.0, lidR = 0.0, gx = 0.0, gy = 0.0;
+        if (const JsonValue* lids = expr.get("lids"); lids != nullptr && lids->isArray() && lids->items.size() >= 2) {
+            if (lids->items[0].isNumber()) lidL = lids->items[0].number;
+            if (lids->items[1].isNumber()) lidR = lids->items[1].number;
+        }
+        if (const JsonValue* gaze = expr.get("gaze"); gaze != nullptr && gaze->isArray() && gaze->items.size() >= 6) {
+            if (gaze->items[4].isNumber()) gx = gaze->items[4].number;
+            if (gaze->items[5].isNumber()) gy = gaze->items[5].number;
+        }
+        std::string extra;
+        if (const JsonValue* sq = expr.get("squint"); sq != nullptr && sq->isArray() && sq->items.size() >= 2) {
+            const bool hasL = sq->items[0].isNumber();
+            const bool hasR = sq->items[1].isNumber();
+            if (hasL || hasR) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "Squint L %s / R %s",
+                              hasL ? twoDecimals(sq->items[0].number).c_str() : "—",
+                              hasR ? twoDecimals(sq->items[1].number).c_str() : "—");
+                extra = buf;
+            }
+        }
+        if (const JsonValue* br = expr.get("brows"); br != nullptr && br->isArray() && br->items.size() >= 2 &&
+            br->items[0].isNumber() && br->items[1].isNumber()) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%sBrows L %.2f / R %.2f", extra.empty() ? "" : "   ",
+                          br->items[0].number, br->items[1].number);
+            extra += buf;
+        }
+        const double cardH = extra.empty() ? 78 : 102;
+        fillRounded(pen, kInnerX, y, kInnerRight - kInnerX, cardH, 12, kControl);
+        strokeRounded(pen, kInnerX, y, kInnerRight - kInnerX, cardH, 12, kBorder, 1.5);
+        pen.text(kInnerX + 18, y + 28, t.afkSummaryTitle, 16, kTextMuted, true);
+        char line1[160];
+        std::snprintf(line1, sizeof(line1), t.afkSummaryLidsFormat, lidL, lidR, gx, gy);
+        const double s1 = fitSize(pen, line1, 18, 12, kInnerRight - kInnerX - 36, true);
+        pen.text(kInnerX + 18, y + 58, line1, s1, kText, true);
+        if (!extra.empty()) {
+            const double s2 = fitSize(pen, extra, 15, 11, kInnerRight - kInnerX - 36, false);
+            pen.text(kInnerX + 18, y + 84, extra, s2, kTextMuted, false);
+        }
+        y += cardH + 18;
+    } else {
+        for (const std::string& line : wrapText(pen, t.afkNotRecorded, 16, false, kInnerRight - kInnerX, 3)) {
+            pen.text(kInnerX, y + 14, line, 16, kTextMuted);
+            y += 22;
+        }
+        y += 14;
+    }
+    // 4. Keybind hint at the bottom
+    for (const std::string& line : wrapText(pen, t.afkKeybindNote, 14, false, kInnerRight - kInnerX, 3)) {
+        pen.text(kInnerX, y + 10, line, 14, kTextMuted);
+        y += 20;
     }
 }
 

@@ -1,6 +1,6 @@
 //! status.json, which the panel reads to show what is being sent and where.
 
-use crate::capture::CaptureResult;
+use crate::capture::{AfkCaptureResult, CaptureResult};
 use crate::config::{ExtraFormat, OutputKind, Settings};
 use crate::dest::Net;
 use serde::Serialize;
@@ -53,6 +53,8 @@ pub struct Status<'a> {
     /// Datagrams dropped in the last second because the network could not take them at once (sending never waits).
     pub dropped_rate: f32,
     pub tracking: bool,
+    /// True while sending the recorded AFK expression (paused or tracking lost with afk_expression_enabled).
+    pub afk_active: bool,
     pub raw: Option<RawValues>,
     pub sent: Option<SentValues>,
     pub calibration: CalibrationStatus,
@@ -72,6 +74,8 @@ pub struct Status<'a> {
     pub effective: &'a Settings,
     /// The latest gaze capture the panel asked for.
     pub gaze_capture: Option<&'a CaptureResult>,
+    /// The latest AFK expression capture the panel asked for.
+    pub afk_capture: Option<&'a AfkCaptureResult>,
     /// The last problem frameeyeosc logged (see `log_error`), kept after it clears; None if there was none yet.
     pub last_error: Option<LastError>,
 }
